@@ -8,19 +8,33 @@ from .common import ConflictError, Error, digest, parse, pretty, repo_root, stri
 from .compiler import (
     BASELINE,
     KNOWLEDGE,
+    LOCK,
     POLICY,
     evidence_check,
+    load_markdown_skill_files,
     project_from_report,
     read_existing,
     read_existing_knowledge,
     read_manifest_info,
     render,
+    scaffold_markdown_skill,
     shadow_check,
+    validate_skill_folder_on_disk,
     verify_artifacts,
     write_plan,
 )
-from .policy import check_all, counts, enforce_previous, load_team, merge, new_violations, validate_baseline, validate_policy
-from .repository import Snapshot, head_sha, repo_identity, working_tree_state
+from .policy import (
+    ast_grep_version_qualified,
+    check_all,
+    counts,
+    enforce_previous,
+    load_team,
+    merge,
+    new_violations,
+    validate_baseline,
+    validate_policy,
+)
+from .repository import Snapshot, WorkingTreeSnapshot, head_sha, repo_identity, working_tree_state
 from .storage import SQLiteManager
 
 
@@ -32,11 +46,40 @@ def _repo(args) -> str:
     return getattr(args, "repo", None) or "."
 
 
-def get_team(args):
+def get_team(args, allow_local_default: bool = False, root=None, check_lock_digest: bool = False):
     p = getattr(args, "team", None) or os.environ.get("AIGOV_TEAM")
+    used_default = False
+    if not p and allow_local_default and not getattr(args, "ci", False):
+        ucfg = workspace.load_user_config()
+        p = ucfg.get("default_team_policy")
+        used_default = bool(p)
     if not p:
-        raise Error("Set --team /trusted/policy.json or AIGOV_TEAM; no implicit trust in repository")
-    return load_team(p)
+        raise Error(
+            "Set --team /trusted/policy.json or AIGOV_TEAM (or configure local default_team_policy via "
+            "'aigov onboard --team ...' for non-CI local commands); no implicit trust in repository"
+        )
+    team = load_team(p)
+    if used_default and check_lock_digest and root is not None:
+        with Snapshot(root, "HEAD") as snap:
+            if LOCK in snap.entries:
+                lock_obj = snap.json(LOCK)
+                if lock_obj.get("team_digest") and lock_obj["team_digest"] != digest(team):
+                    raise Error(
+                        f"Local default_team_policy ({p}) digest does not match repository {LOCK}. "
+                        "Update your L1 policy or pass --team explicitly."
+                    )
+    return team
+
+
+def _resolve_ast_grep_batch(args) -> bool:
+    if getattr(args, "ast_grep_batch", False):
+        return True
+    mode = getattr(args, "ast_grep_mode", "auto")
+    if mode == "batch":
+        return True
+    if mode == "unit":
+        return False
+    return ast_grep_version_qualified(getattr(args, "ast_grep", "ast-grep"))
 
 
 def _clone_db(root) -> tuple[SQLiteManager, Path, dict]:
@@ -148,7 +191,8 @@ def cmd_init_refresh(args, snap, team) -> None:
     project = {**project, "facts": report["facts"], "source_sha": snap.sha}
     evidence_check(project, snap, old)
     merged = merge(team, project)
-    violations = check_all(snap, merged["checks"], args.ast_grep, skip_commands=True, ast_grep_batch=args.ast_grep_batch)
+    use_batch = _resolve_ast_grep_batch(args)
+    violations = check_all(snap, merged["checks"], args.ast_grep, skip_commands=True, ast_grep_batch=use_batch)
     secret_ids = {r["id"] for r in merged["checks"] if r["kind"] == "secret-scan"}
     if any(v["rule"] in secret_ids for v in violations):
         raise Error("Possible secrets detected; resolve before initialization (never baselined).")
@@ -169,9 +213,68 @@ def cmd_init_refresh(args, snap, team) -> None:
         baseline = {"schema": 1, "counts": actual}
     existing_k = read_existing_knowledge(snap)
     team_wfs = workflows.load_team_workflows_from_snapshot(snap)
-    files = render(team, project, baseline, knowledge_obj=existing_k, team_workflows=team_wfs)
+    allow_plugins = bool(team.get("allow_executable_plugins", False))
+    with WorkingTreeSnapshot(snap.root) as wt_snap:
+        skill_files = load_markdown_skill_files(wt_snap, merged["skills"], allow_plugins=allow_plugins)
+    files = render(
+        team, project, baseline,
+        knowledge_obj=existing_k, team_workflows=team_wfs, skill_files=skill_files,
+    )
     shadow_check(snap, files, project=project, team=team)
     write_plan(snap.root, files, read_manifest_info(snap), args.apply)
+
+
+def cmd_verify_working_tree(args, root, team) -> int:
+    if args.ci:
+        raise Error("--working-tree is forbidden with --ci")
+    if args.partial_local:
+        raise Error("--working-tree cannot be combined with --partial-local")
+    if args.ref != "HEAD":
+        raise Error("--working-tree cannot be combined with --ref")
+    if args.base:
+        raise Error("--base requires --ci")
+    with WorkingTreeSnapshot(root) as wt_snap:
+        if POLICY not in wt_snap.entries:
+            raise Error(f"Repository not initialized ({POLICY} missing)")
+        if BASELINE not in wt_snap.entries:
+            raise Error(f"Baseline missing ({BASELINE})")
+        project = validate_policy(wt_snap.json(POLICY), "L2")
+        baseline = validate_baseline(wt_snap.json(BASELINE))
+        if LOCK in wt_snap.entries:
+            lock_obj = wt_snap.json(LOCK)
+            if lock_obj.get("team_digest") and lock_obj["team_digest"] != digest(team):
+                raise Error(
+                    f"Team policy digest mismatch against {LOCK}; update L1 policy or run 'aigov refresh'"
+                )
+        merged = merge(team, project)
+        allow_plugins = bool(team.get("allow_executable_plugins", False))
+        load_markdown_skill_files(wt_snap, merged["skills"], allow_plugins=allow_plugins)
+        violations = check_all(
+            wt_snap,
+            merged["checks"],
+            args.ast_grep,
+            execute_commands=args.execute_checks,
+            ast_grep_batch=_resolve_ast_grep_batch(args),
+        )
+        secret_ids = {r["id"] for r in merged["checks"] if r["kind"] in ("secret-scan", "command")}
+        bad = new_violations(violations, baseline["counts"])
+        for v in violations:
+            if v["rule"] in secret_ids and v not in bad:
+                bad.append(v)
+        result = {
+            "status": "failed" if bad else "passed",
+            "scope": "working_tree",
+            "authoritative": False,
+            "base_commit": wt_snap.sha,
+            "changed_paths": sorted(wt_snap.changed_paths),
+            "team": team["version"],
+            "violations": bad,
+            "legacy_occurrences": len(violations) - len(bad),
+            "checks": len(merged["checks"]),
+            "note": "Non-authoritative working-tree check; run 'aigov verify --ref INDEX' before committing and 'aigov verify --ci' in CI.",
+        }
+        out(result)
+        return 1 if bad else 0
 
 
 def cmd_verify(args, snap, team) -> int:
@@ -191,6 +294,7 @@ def cmd_verify(args, snap, team) -> int:
         if inventory(source)[0] != project.get("facts"):
             raise Error("Project inventory does not match recorded source commit")
     merged = merge(team, project)
+    allow_plugins = bool(team.get("allow_executable_plugins", False))
     if args.ci:
         if args.ref == "INDEX":
             raise Error("CI requires a committed revision")
@@ -206,6 +310,10 @@ def cmd_verify(args, snap, team) -> int:
                     enforce_previous(old, project)
                     if old["guides"] != project["guides"] or old["skills"] != project["skills"]:
                         raise Error("New semantic L2 guides/skills require protected governance approval")
+                    old_skill_files = load_markdown_skill_files(base, merge(team, old)["skills"], allow_plugins=allow_plugins)
+                    new_skill_files = load_markdown_skill_files(snap, merged["skills"], allow_plugins=allow_plugins)
+                    if old_skill_files != new_skill_files:
+                        raise Error("Changes to native Markdown skills/resources (.agents/skills/**) require protected governance approval")
                     old_k = read_existing_knowledge(base)
                     new_k = read_existing_knowledge(snap)
                     if old_k != new_k:
@@ -224,7 +332,7 @@ def cmd_verify(args, snap, team) -> int:
         merged["checks"],
         args.ast_grep,
         execute_commands=args.execute_checks,
-        ast_grep_batch=args.ast_grep_batch,
+        ast_grep_batch=_resolve_ast_grep_batch(args),
     )
     secret_ids = {r["id"] for r in merged["checks"] if r["kind"] in ("secret-scan", "command")}
     bad = new_violations(violations, baseline["counts"])
@@ -299,9 +407,13 @@ def cmd_workspace(args) -> int:
     root = _repo(args)
     act = args.action
     if act == "setup":
-        if args.uninstall_skill:
-            removed = workspace.uninstall_global_skill()
-            out({"global_skill_removed": removed})
+        if args.uninstall_skill or args.uninstall_commands:
+            res: dict = {}
+            if args.uninstall_skill:
+                res["global_skill_removed"] = workspace.uninstall_global_skill(target=args.skill_dir)
+            if args.uninstall_commands:
+                res["global_commands_removed"] = workspace.uninstall_global_commands()
+            out(res)
             return 0
         overrides = {
             "autonomy": args.autonomy,
@@ -322,7 +434,7 @@ def cmd_workspace(args) -> int:
         )
         res = {"directory": str(d), "effective": eff}
         if args.install_skill:
-            res["global_skill"] = str(workspace.install_global_skill(force=args.force))
+            res["global_skill"] = str(workspace.install_global_skill(force=args.force, target=args.skill_dir))
         if args.install_commands:
             res["global_commands"] = [str(p) for p in workspace.install_global_commands()]
         out(res)
@@ -376,6 +488,102 @@ def cmd_workspace(args) -> int:
             session_overrides=sess_ov or None,
         )
     raise Error(f"Unknown workspace action: {act}")
+
+
+def cmd_onboard(args) -> int:
+    root = _repo(args)
+    res = local.onboard(
+        root,
+        team_policy=args.team or os.environ.get("AIGOV_TEAM"),
+        preset=args.preset,
+        install_skill=not args.no_skill,
+        skill_target=args.skill_dir,
+        install_commands=args.install_commands,
+        opencode_bin=args.opencode,
+    )
+    out(res)
+    return 0
+
+
+def cmd_skill(args) -> int:
+    root = _repo(args)
+    rr = repo_root(root)
+    act = args.action
+    if act == "new":
+        out(scaffold_markdown_skill(
+            rr,
+            args.skill_id,
+            args.description,
+            when_to_use=args.when_to_use,
+            when_not_to_use=args.when_not_to_use,
+            apply=args.apply,
+        ))
+        return 0
+    if act == "validate":
+        allow_plugins = False
+        try:
+            tp = get_team(args, allow_local_default=True)
+            allow_plugins = bool(tp.get("allow_executable_plugins", False))
+        except Error:
+            allow_plugins = False
+        if args.skill_id:
+            out(validate_skill_folder_on_disk(rr, args.skill_id, allow_plugins=allow_plugins))
+            return 0
+        sdir = rr / ".agents" / "skills"
+        if not sdir.is_dir():
+            out({"validated": []})
+            return 0
+        results = []
+        for sub in sorted(sdir.iterdir()):
+            if sub.is_dir():
+                results.append(validate_skill_folder_on_disk(rr, sub.name, allow_plugins=allow_plugins))
+        out({"validated": results})
+        return 0
+    if act == "list":
+        declared: dict[str, dict] = {}
+        with WorkingTreeSnapshot(rr) as wt:
+            if POLICY in wt.entries:
+                proj = validate_policy(wt.json(POLICY), "L2")
+                for s in proj.get("skills", []):
+                    declared[s["id"]] = {
+                        "id": s["id"],
+                        "kind": s.get("kind", "inline"),
+                        "description": s["description"],
+                        "when_to_use": s.get("when_to_use"),
+                        "resources": s.get("resources", []),
+                        "source": "L2",
+                    }
+        try:
+            tp = get_team(args, allow_local_default=True)
+            for s in tp.get("skills", []):
+                declared.setdefault(s["id"], {
+                    "id": s["id"],
+                    "kind": s.get("kind", "inline"),
+                    "description": s["description"],
+                    "when_to_use": s.get("when_to_use"),
+                    "resources": s.get("resources", []),
+                    "source": "L1",
+                })
+        except Error:
+            pass
+        on_disk = []
+        sdir = rr / ".agents" / "skills"
+        if sdir.is_dir():
+            for sub in sorted(sdir.iterdir()):
+                if sub.is_dir() and (sub / "SKILL.md").is_file():
+                    on_disk.append(sub.name)
+        undeclared = [sid for sid in on_disk if sid not in declared]
+        out({"skills": [declared[k] for k in sorted(declared)], "undeclared_on_disk": undeclared})
+        return 0
+    if act == "show":
+        info = validate_skill_folder_on_disk(rr, args.skill_id, allow_plugins=False)
+        body = (rr / ".agents" / "skills" / args.skill_id / "SKILL.md").read_text(encoding="utf-8")
+        if args.format == "json":
+            out({**info, "content": body})
+        else:
+            print(body, end="" if body.endswith("\n") else "\n")
+        return 0
+    raise Error(f"Unknown skill action: {act}")
 
 
 # --- Workflow commands ---
@@ -470,8 +678,27 @@ def cmd_task(args) -> int:
         return 0
     if act == "transition":
         tid = tasks.resolve_task_id(db, root, explicit_task=args.task, for_write=True, env_task_id_qualified=env_qual)
-        out(tasks.transition_task(db, ddir, tid, args.status, args.expected_revision, reason=args.reason))
+        out(tasks.transition_task(
+            db, ddir, tid, args.status, args.expected_revision,
+            reason=args.reason, force_deps=args.force_deps,
+        ))
         return 0
+    if act == "step":
+        tid = tasks.resolve_task_id(db, root, explicit_task=args.task, for_write=True, env_task_id_qualified=env_qual)
+        step_act = "skip" if args.skip else "done"
+        out(tasks.mark_node_completed(
+            db, tid, args.node_id, args.expected_revision, action=step_act, data_dir=ddir,
+        ))
+        return 0
+    if act == "depend":
+        tasks.add_task_dependency(db, args.task_id, args.on)
+        out(tasks.get_task(db, args.task_id))
+        return 0
+    if act == "config":
+        if args.task_config_action == "set":
+            tid = tasks.resolve_task_id(db, root, explicit_task=args.task, for_write=True, env_task_id_qualified=env_qual)
+            out(tasks.set_task_override(db, ddir, tid, args.key, args.value, args.expected_revision))
+            return 0
     if act == "switch-workflow":
         tid = tasks.resolve_task_id(db, root, explicit_task=args.task, for_write=True, env_task_id_qualified=env_qual)
         out(tasks.recompose_task_workflow(db, ddir, tid, args.expected_revision, new_domain=args.domain_id, team_workflows=_team_wfs_safe(root)))
@@ -548,6 +775,14 @@ def cmd_task(args) -> int:
             tid = tasks.resolve_task_id(db, root, explicit_task=args.task, for_write=False, env_task_id_qualified=env_qual)
             out(tasks.mission_conflicts(db, tid))
             return 0
+        if ma == "brief":
+            tid = tasks.resolve_task_id(db, root, explicit_task=args.task, for_write=False, env_task_id_qualified=env_qual)
+            brief = tasks.render_mission_brief(db, tid, args.mission_id)
+            if args.format == "json":
+                out(brief)
+            else:
+                print(tasks.format_mission_brief_markdown(brief), end="")
+            return 0
     if act == "board":
         ba = args.board_action
         if ba == "post":
@@ -581,26 +816,44 @@ def cmd_task(args) -> int:
 
 # --- Memory commands ---
 
-def _collect_memories_for_scopes(root, scope: str, task_id: str | None) -> list[dict]:
-    rr = repo_root(root)
+def _collect_memories_for_scopes(
+    root,
+    scope: str,
+    task_id: str | None,
+    query: str | None = None,
+) -> tuple[list[dict], dict[str, float]]:
     scopes = ("task", "project", "global") if scope == "all" else (scope,)
     items: list[dict] = []
+    fts_ranks: dict[str, float] = {}
     for sc in scopes:
         if sc == "task":
             db, _, user_cfg = _clone_db(root)
             tid = task_id
             if not tid:
                 try:
-                    tid = tasks.resolve_task_id(db, root, explicit_task=None, for_write=False, env_task_id_qualified=bool(user_cfg.get("env_task_id_qualified")))
+                    tid = tasks.resolve_task_id(
+                        db, root, explicit_task=None, for_write=False,
+                        env_task_id_qualified=bool(user_cfg.get("env_task_id_qualified")),
+                    )
                 except Error:
                     if scope == "all":
                         continue
                     raise
             items.extend(memory.list_memories(db, "task", task_id=tid))
+            if query:
+                hits = db.fts_search("task_memory_fts", query, limit=200)
+                if hits:
+                    for mid, rk in hits.items():
+                        fts_ranks[mid] = min(rk, fts_ranks.get(mid, rk))
         else:
             db, _ = _memory_db(root, sc)
             items.extend(memory.list_memories(db, sc))
-    return items
+            if query:
+                hits = db.fts_search("personal_memory_fts", query, limit=200)
+                if hits:
+                    for mid, rk in hits.items():
+                        fts_ranks[mid] = min(rk, fts_ranks.get(mid, rk))
+    return items, fts_ranks
 
 
 def cmd_memory(args) -> int:
@@ -633,15 +886,17 @@ def cmd_memory(args) -> int:
                 print(f"- [{m['id']}] ({m['scope']}/{m['kind']}/{m['status']}, rev={m['revision']}) {m['content']}")
         return 0
     if act == "search":
-        entries = _collect_memories_for_scopes(root, args.scope, args.task)
+        entries, fts_ranks = _collect_memories_for_scopes(root, args.scope, args.task, query=args.query)
+        dirty = working_tree_state(rr)["dirty_paths"]
         found = memory.search_memories(
             entries, args.query, repo_root=rr,
-            include_stale=args.include_stale, include_candidates=args.include_candidates, limit=args.limit,
+            include_stale=args.include_stale, include_candidates=args.include_candidates,
+            limit=args.limit, fts_ranks=fts_ranks or None, dirty_paths=dirty,
         )
         out({"results": found})
         return 0
     if act == "check":
-        entries = _collect_memories_for_scopes(root, args.scope, args.task)
+        entries, _ = _collect_memories_for_scopes(root, args.scope, args.task)
         out({"results": memory.check_memories(entries, rr)})
         return 0
     if act == "revalidate":
@@ -670,6 +925,22 @@ def _emit_context(payload: dict, fmt: str) -> None:
         print(context.format_context_markdown(payload), end="")
 
 
+def _prefs_summary(eff: dict) -> dict:
+    return {
+        "autonomy": eff["autonomy"],
+        "persistence": eff["persistence"],
+        "orchestration": eff["orchestration"],
+        "max_agents": eff["max_agents"],
+        "workflow_mode": eff["workflow_mode"],
+        "default_workflow": eff["default_workflow"],
+        "default_extensions": eff["default_extensions"],
+        "approval_preference": eff["approval_preference"],
+        "memory_policy": eff["memory_policy"],
+        "risk_sensitivity": eff["risk_sensitivity"],
+        "budget_hint": eff["budget_hint"],
+    }
+
+
 def cmd_context(args) -> int:
     root = _repo(args)
     rr = repo_root(root)
@@ -681,16 +952,20 @@ def cmd_context(args) -> int:
     cursor = getattr(args, "cursor", None)
 
     if act == "show":
-        eff = workspace.resolve_preferences(root)
-        items = []
-        meta: dict = {"preferences": {"autonomy": eff["autonomy"], "persistence": eff["persistence"], "orchestration": eff["orchestration"], "workflow_mode": eff["workflow_mode"]}}
         tid = None
         try:
             tid = tasks.resolve_task_id(db, root, explicit_task=args.task, for_write=False, env_task_id_qualified=env_qual)
         except Error:
             tid = None
-        if tid:
-            info = tasks.resume_task(db, root, tid)
+        info = tasks.resume_task(db, root, tid) if tid else None
+        task_ov = info["task"].get("overrides") if info else None
+        eff = workspace.resolve_preferences(root, task_overrides=task_ov or None)
+        items = []
+        meta: dict = {"preferences": _prefs_summary(eff)}
+        custom_md = workspace.read_custom_md(root)
+        if custom_md:
+            meta["custom_preferences"] = custom_md
+        if info:
             t = info["task"]
             meta["task_id"] = tid
             meta["drift"] = info["drift"]
@@ -699,21 +974,137 @@ def cmd_context(args) -> int:
                 "title": t["title"],
                 "status": t["status"],
                 "kind": "task",
-                "content": f"revision={t['revision']} workflow={t['domain_workflow']} extensions={t['extensions']} node={t['current_node']}",
+                "content": (
+                    f"revision={t['revision']} workflow={t['domain_workflow']} "
+                    f"extensions={t['extensions']} node={t['current_node']}"
+                ),
             })
             if info["latest_checkpoint"]:
                 cp = info["latest_checkpoint"]
-                items.append({"id": cp["id"], "kind": "checkpoint", "status": cp["coverage_status"], "content": cp["summary"]})
+                items.append({
+                    "id": cp["id"],
+                    "kind": "checkpoint",
+                    "status": cp["coverage_status"],
+                    "content": cp["summary"],
+                    "next_steps": cp.get("next_steps", []),
+                    "blockers": cp.get("blockers", []),
+                })
         payload = context.build_bounded_response("show", items, max_bytes=max_b, cursor=cursor, meta=meta)
+        _emit_context(payload, fmt)
+        return 0
+    if act == "brief":
+        tid = None
+        try:
+            tid = tasks.resolve_task_id(db, root, explicit_task=args.task, for_write=False, env_task_id_qualified=env_qual)
+        except Error:
+            tid = None
+        info = tasks.resume_task(db, root, tid) if tid else None
+        task_ov = info["task"].get("overrides") if info else None
+        eff = workspace.resolve_preferences(root, task_overrides=task_ov or None)
+        meta = {"preferences": _prefs_summary(eff)}
+        custom_md = workspace.read_custom_md(root)
+        if custom_md:
+            meta["custom_preferences"] = custom_md
+        if args.query:
+            meta["query"] = args.query
+        items = []
+        if info:
+            t = info["task"]
+            meta["task_id"] = tid
+            meta["drift"] = info["drift"]
+            total_nodes = len(t["composed_workflow"].get("nodes", []))
+            done_count = len(t.get("completed_nodes", []))
+            recheck_s = f" recheck={t['needs_recheck_nodes']}" if t.get("needs_recheck_nodes") else ""
+            items.append({
+                "id": t["id"],
+                "title": t["title"],
+                "status": t["status"],
+                "kind": "task",
+                "content": (
+                    f"revision={t['revision']} workflow={t['domain_workflow']} extensions={t['extensions']} "
+                    f"node={t['current_node']} progress={done_count}/{total_nodes}{recheck_s}"
+                ),
+            })
+            if info["latest_checkpoint"]:
+                cp = info["latest_checkpoint"]
+                items.append({
+                    "id": cp["id"],
+                    "kind": "checkpoint",
+                    "status": cp["coverage_status"],
+                    "content": cp["summary"],
+                    "next_steps": cp.get("next_steps", []),
+                    "blockers": cp.get("blockers", []),
+                })
+            active_ms = [m for m in tasks.list_missions(db, tid) if m["status"] not in ("integrated", "abandoned")]
+            for m in active_ms[:5]:
+                items.append({
+                    "id": m["id"],
+                    "kind": "mission",
+                    "role": m["role"],
+                    "revision": m["revision"],
+                    "status": m["status"],
+                    "objective": m["objective"],
+                    "write_scope": m["write_scope"],
+                    "worktree_path": m.get("worktree_path"),
+                })
+            decs = tasks.read_board(db, tid, kind="decision")[-5:]
+            for d in decs:
+                items.append({
+                    "id": d["id"],
+                    "kind": "decision",
+                    "title": d["topic"],
+                    "content": d["content"],
+                })
+        if args.query:
+            dirty = working_tree_state(rr)["dirty_paths"]
+            try:
+                with Snapshot(rr, "HEAD") as snap:
+                    kobj = read_existing_knowledge(snap) or knowledge.empty_knowledge()
+                enriched_k = [
+                    {**e, "freshness": (fr := knowledge.verify_freshness(e, rr, dirty_paths=dirty))["freshness"], "freshness_reason": fr["reason"]}
+                    for e in kobj.get("entries", [])
+                ]
+                for ke in context.filter_knowledge_entries(enriched_k, args.query, include_stale=False)[:5]:
+                    items.append({
+                        "id": ke["id"],
+                        "kind": f"knowledge/{ke['kind']}",
+                        "title": ke["title"],
+                        "freshness": ke["freshness"],
+                        "content": ke["content"],
+                    })
+            except Error:
+                pass
+            entries, fts_ranks = _collect_memories_for_scopes(root, "all", tid, query=args.query)
+            for me in memory.search_memories(
+                entries, args.query, repo_root=rr,
+                include_stale=False, include_candidates=False, limit=5,
+                fts_ranks=fts_ranks or None, dirty_paths=dirty,
+            ):
+                items.append({
+                    "id": me["id"],
+                    "kind": f"memory/{me['scope']}/{me['kind']}",
+                    "freshness": me["freshness"],
+                    "content": me["content"],
+                })
+        payload = context.build_bounded_response("brief", items, max_bytes=max_b, cursor=cursor, meta=meta)
         _emit_context(payload, fmt)
         return 0
     if act == "workflow":
         tid = tasks.resolve_task_id(db, root, explicit_task=args.task, for_write=False, env_task_id_qualified=env_qual)
         t = tasks.get_task(db, tid)
         if fmt == "json":
-            out({"banner": context.BANNER, "task_id": tid, "workflow_digest": t["workflow_digest"], "composed_workflow": t["composed_workflow"]})
+            out({
+                "banner": context.BANNER,
+                "task_id": tid,
+                "revision": t["revision"],
+                "current_node": t["current_node"],
+                "completed_nodes": t["completed_nodes"],
+                "needs_recheck_nodes": t["needs_recheck_nodes"],
+                "workflow_digest": t["workflow_digest"],
+                "composed_workflow": t["composed_workflow"],
+            })
         else:
-            print(f"{context.BANNER}\n# Workflow for {tid} ({t['domain_workflow']})\nExtensions: {', '.join(t['extensions']) or 'none'}\nDigest: {t['workflow_digest'][:16]}")
+            print(f"{context.BANNER}\n{tasks.render_workflow_progress_markdown(t)}", end="")
         return 0
     if act == "decisions":
         tid = tasks.resolve_task_id(db, root, explicit_task=args.task, for_write=False, env_task_id_qualified=env_qual)
@@ -732,10 +1123,12 @@ def cmd_context(args) -> int:
         _emit_context(payload, fmt)
         return 0
     if act == "memory":
-        entries = _collect_memories_for_scopes(root, args.scope, args.task)
+        entries, fts_ranks = _collect_memories_for_scopes(root, args.scope, args.task, query=args.query)
+        dirty = working_tree_state(rr)["dirty_paths"]
         found = memory.search_memories(
             entries, args.query, repo_root=rr,
-            include_stale=args.include_stale, include_candidates=args.include_candidates, limit=200,
+            include_stale=args.include_stale, include_candidates=args.include_candidates,
+            limit=200, fts_ranks=fts_ranks or None, dirty_paths=dirty,
         )
         payload = context.build_bounded_response("memory", found, max_bytes=max_b, cursor=cursor, meta={"query": args.query})
         _emit_context(payload, fmt)
@@ -849,8 +1242,15 @@ def cmd_knowledge(args) -> int:
             res = knowledge.check_proposal(db, rr, args.kp_id, confirm_on_head=args.confirm_on_head)
             out(res)
             return 1 if res["issues"] else 0
+        if pa == "edit":
+            out(knowledge.update_proposal_content(
+                db, args.kp_id, args.expected_revision,
+                title=args.title, content=args.content,
+                evidence=args.evidence, invalidate_on=args.invalidate_on,
+            ))
+            return 0
     if act == "publish":
-        team = get_team(args)
+        team = get_team(args, allow_local_default=True, root=rr, check_lock_digest=True)
         with Snapshot(rr, "HEAD") as snap:
             project = read_existing(snap)
             if project is None:
@@ -859,8 +1259,14 @@ def cmd_knowledge(args) -> int:
             existing_k = read_existing_knowledge(snap) or knowledge.empty_knowledge()
             old_ids = {e["id"] for e in existing_k.get("entries", [])}
             team_wfs = workflows.load_team_workflows_from_snapshot(snap)
+            merged = merge(team, project)
+            allow_plugins = bool(team.get("allow_executable_plugins", False))
+            skill_files = load_markdown_skill_files(snap, merged["skills"], allow_plugins=allow_plugins)
             p, new_k = knowledge.prepare_publish(db, rr, args.kp_id, args.expected_revision, existing_knowledge=existing_k)
-            files = render(team, project, baseline, knowledge_obj=new_k, team_workflows=team_wfs)
+            files = render(
+                team, project, baseline,
+                knowledge_obj=new_k, team_workflows=team_wfs, skill_files=skill_files,
+            )
             shadow_check(snap, files, project=project, team=team)
             manifest_info = read_manifest_info(snap)
         write_plan(rr, files, manifest_info, apply=args.apply)
@@ -922,16 +1328,52 @@ def parser() -> argparse.ArgumentParser:
         a.add_argument("--approve-governance", action="store_true")
         a.add_argument("--ast-grep", default="ast-grep")
         a.add_argument("--ast-grep-batch", action="store_true")
+        a.add_argument("--ast-grep-mode", choices=("auto", "unit", "batch"), default="auto")
 
     a = gov("verify", "Check exact committed artifacts and deterministic rules")
     a.add_argument("--ci", action="store_true")
     a.add_argument("--base")
     a.add_argument("--bootstrap", action="store_true")
     a.add_argument("--partial-local", action="store_true")
+    a.add_argument("--working-tree", action="store_true")
     a.add_argument("--approve-governance", action="store_true")
     a.add_argument("--ast-grep", default="ast-grep")
     a.add_argument("--ast-grep-batch", action="store_true")
+    a.add_argument("--ast-grep-mode", choices=("auto", "unit", "batch"), default="auto")
     a.add_argument("--execute-checks", action="store_true")
+
+    # One-command onboarding (v1.0)
+    a = sub.add_parser("onboard", help="One-command non-destructive developer onboarding")
+    _add_repo_flag(a)
+    a.add_argument("--team", help="Path to trusted L1 team policy (saved as local default_team_policy)")
+    a.add_argument("--preset", choices=workspace.DIMENSION_CHOICES["preset"], default="P2")
+    a.add_argument("--skill-dir", choices=("auto", "agents", "opencode"), default="auto")
+    a.add_argument("--install-commands", action="store_true")
+    a.add_argument("--no-skill", action="store_true")
+    a.add_argument("--opencode", default="opencode")
+
+    # Skills management (v1.0)
+    sk = sub.add_parser("skill", help="Manage native Markdown repository skills (.agents/skills/<id>/)")
+    _add_repo_flag(sk)
+    sksp = sk.add_subparsers(dest="action", required=True)
+    b = sksp.add_parser("list")
+    _add_repo_flag(b)
+    b.add_argument("--team")
+    b = sksp.add_parser("show")
+    _add_repo_flag(b)
+    b.add_argument("skill_id")
+    b.add_argument("--format", choices=("json", "markdown"), default="markdown")
+    b = sksp.add_parser("validate")
+    _add_repo_flag(b)
+    b.add_argument("skill_id", nargs="?")
+    b.add_argument("--team")
+    b = sksp.add_parser("new")
+    _add_repo_flag(b)
+    b.add_argument("skill_id")
+    b.add_argument("--description", required=True)
+    b.add_argument("--when-to-use")
+    b.add_argument("--when-not-to-use")
+    b.add_argument("--apply", action="store_true")
 
     # Backwards-compatible v0.1.0 local alias
     a = sub.add_parser("local", help="Manage private local profiles (legacy alias for workspace)")
@@ -974,7 +1416,9 @@ def parser() -> argparse.ArgumentParser:
     b.add_argument("--standalone", action="store_true")
     b.add_argument("--install-skill", action="store_true")
     b.add_argument("--uninstall-skill", action="store_true")
+    b.add_argument("--skill-dir", choices=("auto", "agents", "opencode"), default="auto")
     b.add_argument("--install-commands", action="store_true")
+    b.add_argument("--uninstall-commands", action="store_true")
     b.add_argument("--force", action="store_true")
 
     b = wsp.add_parser("preset")
@@ -1073,6 +1517,31 @@ def parser() -> argparse.ArgumentParser:
     b.add_argument("--task")
     b.add_argument("--expected-revision", type=int, required=True)
     b.add_argument("--reason")
+    b.add_argument("--force-deps", action="store_true")
+
+    b = tksp.add_parser("step")
+    _add_repo_flag(b)
+    b.add_argument("node_id")
+    b.add_argument("--task")
+    b.add_argument("--expected-revision", type=int, required=True)
+    grp = b.add_mutually_exclusive_group()
+    grp.add_argument("--done", action="store_true")
+    grp.add_argument("--skip", action="store_true")
+
+    b = tksp.add_parser("depend")
+    _add_repo_flag(b)
+    b.add_argument("task_id")
+    b.add_argument("--on", required=True)
+
+    tc = tksp.add_parser("config")
+    _add_repo_flag(tc)
+    tcsp = tc.add_subparsers(dest="task_config_action", required=True)
+    b = tcsp.add_parser("set")
+    _add_repo_flag(b)
+    b.add_argument("key")
+    b.add_argument("value")
+    b.add_argument("--task")
+    b.add_argument("--expected-revision", type=int, required=True)
 
     b = tksp.add_parser("switch-workflow")
     _add_repo_flag(b)
@@ -1168,6 +1637,12 @@ def parser() -> argparse.ArgumentParser:
     b = mssp.add_parser("conflicts")
     _add_repo_flag(b)
     b.add_argument("--task")
+
+    b = mssp.add_parser("brief")
+    _add_repo_flag(b)
+    b.add_argument("mission_id")
+    b.add_argument("--task")
+    b.add_argument("--format", choices=("json", "markdown"), default="json")
 
     bd = tksp.add_parser("board")
     _add_repo_flag(bd)
@@ -1271,6 +1746,14 @@ def parser() -> argparse.ArgumentParser:
     b.add_argument("--cursor")
     b.add_argument("--format", choices=("json", "markdown"), default="json")
 
+    b = cxsp.add_parser("brief")
+    _add_repo_flag(b)
+    b.add_argument("--task")
+    b.add_argument("--query")
+    b.add_argument("--max-bytes", type=int, default=context.DEFAULT_MAX_BYTES)
+    b.add_argument("--cursor")
+    b.add_argument("--format", choices=("json", "markdown"), default="json")
+
     b = cxsp.add_parser("workflow")
     _add_repo_flag(b)
     b.add_argument("--task")
@@ -1342,6 +1825,14 @@ def parser() -> argparse.ArgumentParser:
     _add_repo_flag(b)
     b.add_argument("kp_id")
     b.add_argument("--confirm-on-head", action="store_true")
+    b = kpsp.add_parser("edit")
+    _add_repo_flag(b)
+    b.add_argument("kp_id")
+    b.add_argument("--expected-revision", type=int, required=True)
+    b.add_argument("--title")
+    b.add_argument("--content")
+    b.add_argument("--evidence", action="append")
+    b.add_argument("--invalidate-on", action="append")
 
     b = knsp.add_parser("publish")
     _add_repo_flag(b)
@@ -1375,6 +1866,10 @@ def main(argv=None) -> int:
             return 0
         if args.command == "workspace":
             return cmd_workspace(args)
+        if args.command == "onboard":
+            return cmd_onboard(args)
+        if args.command == "skill":
+            return cmd_skill(args)
         if args.command == "workflow":
             return cmd_workflow(args)
         if args.command == "task":
@@ -1387,8 +1882,15 @@ def main(argv=None) -> int:
             return cmd_knowledge(args)
 
         root = _repo(args)
+        if args.command == "verify" and args.working_tree:
+            if args.ci:
+                raise Error("--working-tree is forbidden with --ci")
+            team = get_team(args, allow_local_default=True, root=root, check_lock_digest=True)
+            return cmd_verify_working_tree(args, root, team)
         with Snapshot(root, args.ref) as snap:
-            team = get_team(args)
+            allow_local_default = not getattr(args, "ci", False)
+            check_lock = args.command == "verify"
+            team = get_team(args, allow_local_default=allow_local_default, root=root, check_lock_digest=check_lock)
             if args.command == "scan":
                 cmd_scan(args, snap, team)
             elif args.command == "draft":

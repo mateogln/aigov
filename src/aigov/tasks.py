@@ -25,6 +25,15 @@ from .storage import SQLiteManager, check_row_clean, expect_revision
 from .workflows import ROLES, canonical_workflow_id, compose_workflow, load_catalog
 
 TASK_STATUSES = frozenset({"pending", "running", "paused", "blocked", "in_review", "completed", "cancelled"})
+_TASK_ALLOWED = {
+    "pending": {"running", "paused", "blocked", "cancelled"},
+    "running": {"paused", "blocked", "in_review", "completed", "cancelled"},
+    "paused": {"running", "blocked", "cancelled"},
+    "blocked": {"running", "paused", "cancelled"},
+    "in_review": {"running", "blocked", "completed", "cancelled"},
+    "completed": {"running"},
+    "cancelled": {"pending", "running"},
+}
 MISSION_STATUSES = frozenset({"created", "assigned", "running", "reported", "accepted", "rejected", "integrated", "abandoned"})
 BOARD_KINDS = frozenset({"fact", "hypothesis", "decision", "contract", "blocker", "result"})
 _SLOT_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,47}$")
@@ -269,6 +278,7 @@ def transition_task(
     expected_revision: int,
     reason: str | None = None,
     actor: str = "user",
+    force_deps: bool = False,
 ) -> dict:
     if new_status not in TASK_STATUSES:
         raise Error(f"Invalid task status: {new_status}")
@@ -278,9 +288,24 @@ def transition_task(
         row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
         if row is None:
             raise Error(f"Unknown task: {task_id}")
+        if int(row["revision"]) != expected_revision:
+            raise ConflictError(task_id, expected_revision, int(row["revision"]))
         cur_status = row["status"]
+        if new_status != cur_status and new_status not in _TASK_ALLOWED[cur_status]:
+            raise Error(f"Invalid task transition '{cur_status}' -> '{new_status}'")
         if cur_status in ("completed", "cancelled") and new_status not in ("completed", "cancelled") and not clean_reason:
             raise Error(f"Reopening task from '{cur_status}' requires --reason")
+        if new_status == "completed" and not force_deps:
+            unmet = [
+                f"{r['id']}({r['status']})"
+                for r in conn.execute(
+                    "SELECT t.id, t.status FROM task_dependencies d JOIN tasks t ON t.id = d.depends_on_task_id "
+                    "WHERE d.task_id = ? AND t.status != 'completed' ORDER BY t.id",
+                    (task_id,),
+                )
+            ]
+            if unmet:
+                raise Error(f"Cannot complete task {task_id}: unmet dependencies {', '.join(unmet)}")
         rc = conn.execute(
             "UPDATE tasks SET status=?, reopen_reason=?, revision=revision+1, updated_at=? WHERE id=? AND revision=?",
             (new_status, clean_reason if cur_status in ("completed", "cancelled") else row["reopen_reason"], now, task_id, expected_revision),
@@ -288,7 +313,7 @@ def transition_task(
         expect_revision(rc, conn, "tasks", task_id, expected_revision)
         conn.execute(
             "INSERT INTO task_events(task_id, kind, actor, payload_json, created_at) VALUES(?,?,?,?,?)",
-            (task_id, "status_transition", actor, json.dumps({"from": cur_status, "to": new_status, "reason": clean_reason}), now),
+            (task_id, "status_transition", actor, json.dumps({"from": cur_status, "to": new_status, "reason": clean_reason, "force_deps": force_deps}), now),
         )
         updated = _task_row_to_dict(conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone())
     write_task_projections(db, data_dir, updated)
@@ -355,21 +380,143 @@ def recompose_task_workflow(
     return updated
 
 
-def mark_node_completed(db: SQLiteManager, task_id: str, node_id: str, expected_revision: int) -> dict:
+def mark_node_completed(
+    db: SQLiteManager,
+    task_id: str,
+    node_id: str,
+    expected_revision: int,
+    action: str = "done",
+    data_dir: Path | None = None,
+) -> dict:
+    if action not in ("done", "skip"):
+        raise Error(f"Invalid step action: {action!r} (expected done|skip)")
     now = utc_now()
     with db.write_tx() as conn:
         row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
         if row is None:
             raise Error(f"Unknown task: {task_id}")
+        if int(row["revision"]) != expected_revision:
+            raise ConflictError(task_id, expected_revision, int(row["revision"]))
         cur = _task_row_to_dict(row)
+        wf = cur["composed_workflow"]
+        valid_ids = {n["id"] for n in wf.get("nodes", [])}
+        if node_id not in valid_ids:
+            raise Error(f"Unknown workflow node '{node_id}' for task {task_id} (valid: {', '.join(sorted(valid_ids))})")
         completed = list(dict.fromkeys(cur["completed_nodes"] + [node_id]))
         recheck = [n for n in cur["needs_recheck_nodes"] if n != node_id]
+        next_node = node_id
+        for tr in wf.get("transitions", []):
+            if tr["from"] == node_id and tr["condition"] == "default":
+                next_node = tr["to"]
+                break
         rc = conn.execute(
             "UPDATE tasks SET completed_nodes_json=?, needs_recheck_nodes_json=?, current_node=?, revision=revision+1, updated_at=? WHERE id=? AND revision=?",
-            (json.dumps(completed), json.dumps(recheck), node_id, now, task_id, expected_revision),
+            (json.dumps(completed), json.dumps(recheck), next_node, now, task_id, expected_revision),
         ).rowcount
         expect_revision(rc, conn, "tasks", task_id, expected_revision)
-        return _task_row_to_dict(conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone())
+        conn.execute(
+            "INSERT INTO task_events(task_id, kind, actor, payload_json, created_at) VALUES(?,?,?,?,?)",
+            (task_id, "node_step", "user", json.dumps({"node": node_id, "action": action, "next_node": next_node}), now),
+        )
+        updated = _task_row_to_dict(conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone())
+    if data_dir is not None:
+        write_task_projections(db, data_dir, updated)
+    return updated
+
+
+_TASK_OVERRIDE_CHOICES = {
+    "autonomy": ("manual", "collaborative", "delegated"),
+    "persistence": ("session", "task", "multi_task"),
+    "orchestration": ("single", "native_subagents"),
+    "workflow_mode": ("free", "manual", "adaptive"),
+    "approval_preference": ("every_edit", "per_milestone", "risk_based"),
+    "memory_policy": ("off", "suggest", "auto_capture_candidates"),
+    "risk_sensitivity": ("standard", "high"),
+}
+
+
+def set_task_override(
+    db: SQLiteManager,
+    data_dir: Path,
+    task_id: str,
+    key: str,
+    raw_value: str,
+    expected_revision: int,
+) -> dict:
+    """Set a Level-5 task-scoped preference override (validated, optimistic concurrency)."""
+    if raw_value.lower() in ("null", "none"):
+        val = None
+    elif key == "max_agents":
+        try:
+            val = int(raw_value)
+        except ValueError as e:
+            raise Error("max_agents must be an integer 1..8") from e
+        if not 1 <= val <= 8:
+            raise Error("max_agents must be an integer 1..8")
+    elif key in _TASK_OVERRIDE_CHOICES:
+        if raw_value not in _TASK_OVERRIDE_CHOICES[key]:
+            raise Error(f"Invalid {key}={raw_value!r} (allowed: {', '.join(_TASK_OVERRIDE_CHOICES[key])})")
+        val = raw_value
+    else:
+        raise Error(f"Unsupported task override key: {key!r}")
+
+    now = utc_now()
+    with db.write_tx() as conn:
+        row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if row is None:
+            raise Error(f"Unknown task: {task_id}")
+        if int(row["revision"]) != expected_revision:
+            raise ConflictError(task_id, expected_revision, int(row["revision"]))
+        cur = _task_row_to_dict(row)
+        ov = dict(cur["overrides"])
+        if val is None:
+            ov.pop(key, None)
+        else:
+            ov[key] = val
+        rc = conn.execute(
+            "UPDATE tasks SET overrides_json=?, revision=revision+1, updated_at=? WHERE id=? AND revision=?",
+            (json.dumps(ov, sort_keys=True), now, task_id, expected_revision),
+        ).rowcount
+        expect_revision(rc, conn, "tasks", task_id, expected_revision)
+        conn.execute(
+            "INSERT INTO task_events(task_id, kind, actor, payload_json, created_at) VALUES(?,?,?,?,?)",
+            (task_id, "task_override", "user", json.dumps({"key": key, "value": val}), now),
+        )
+        updated = _task_row_to_dict(conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone())
+    write_task_projections(db, data_dir, updated)
+    return updated
+
+
+def render_workflow_progress_markdown(task: dict) -> str:
+    wf = task["composed_workflow"]
+    completed = set(task.get("completed_nodes", []))
+    recheck = set(task.get("needs_recheck_nodes", []))
+    current = task.get("current_node")
+    by_from: dict[str, list[dict]] = {}
+    for tr in wf.get("transitions", []):
+        by_from.setdefault(tr["from"], []).append(tr)
+    lines = [
+        f"# Workflow — {task['id']} ({task['domain_workflow']}, rev={task['revision']})",
+        f"- Extensions: {', '.join(task.get('extensions', [])) or 'none'}",
+        f"- Digest: `{task['workflow_digest'][:16]}`",
+        f"- Entry points: {', '.join(wf.get('entry_points', []))}",
+        "",
+        "## Steps",
+    ]
+    for n in wf.get("nodes", []):
+        nid = n["id"]
+        if nid in recheck:
+            mark = "[!]"
+        elif nid == current:
+            mark = "[>]"
+        elif nid in completed:
+            mark = "[x]"
+        else:
+            mark = "[ ]"
+        outs = ", ".join(f"{tr['condition']}->{tr['to']}" for tr in by_from.get(nid, []))
+        out_s = f" | next: {outs}" if outs else ""
+        lines.append(f"- {mark} `{nid}` ({n['capability']}/{n['role']}): {n['description']}{out_s}")
+    return "\n".join(lines) + "\n"
 
 
 def _cp_row_to_dict(row) -> dict:
@@ -629,6 +776,16 @@ def assign_mission(
             raise ConflictError(mission_id, expected_revision, int(row["revision"]))
         if "assigned" not in _MISSION_ALLOWED[row["status"]]:
             raise Error(f"Cannot assign mission {mission_id} in status '{row['status']}'")
+        unmet = [
+            f"{r['id']}({r['status']})"
+            for r in conn.execute(
+                "SELECT m.id, m.status FROM mission_dependencies d JOIN missions m ON m.id = d.depends_on_mission_id "
+                "WHERE d.mission_id = ? AND m.status NOT IN ('accepted', 'integrated') ORDER BY m.id",
+                (mission_id,),
+            )
+        ]
+        if unmet:
+            raise Error(f"Cannot assign mission {mission_id}: unmet dependencies {', '.join(unmet)}")
         rc = conn.execute(
             """UPDATE missions SET status='assigned', assigned_to=?, native_session_id=?,
                    revision=revision+1, updated_at=?
@@ -649,12 +806,102 @@ def start_mission(db: SQLiteManager, task_id: str, mission_id: str, expected_rev
             raise ConflictError(mission_id, expected_revision, int(row["revision"]))
         if "running" not in _MISSION_ALLOWED[row["status"]]:
             raise Error(f"Cannot start mission {mission_id} in status '{row['status']}'")
+        unmet = [
+            f"{r['id']}({r['status']})"
+            for r in conn.execute(
+                "SELECT m.id, m.status FROM mission_dependencies d JOIN missions m ON m.id = d.depends_on_mission_id "
+                "WHERE d.mission_id = ? AND m.status NOT IN ('accepted', 'integrated') ORDER BY m.id",
+                (mission_id,),
+            )
+        ]
+        if unmet:
+            raise Error(f"Cannot start mission {mission_id}: unmet dependencies {', '.join(unmet)}")
         rc = conn.execute(
             "UPDATE missions SET status='running', revision=revision+1, updated_at=? WHERE id=? AND task_id=? AND revision=?",
             (now, mission_id, task_id, expected_revision),
         ).rowcount
         expect_revision(rc, conn, "missions", mission_id, expected_revision)
         return _mission_row_to_dict(conn.execute("SELECT * FROM missions WHERE id = ?", (mission_id,)).fetchone())
+
+
+def render_mission_brief(db: SQLiteManager, task_id: str, mission_id: str) -> dict:
+    """Build a self-contained delegation brief ready for a native OpenCode subagent."""
+    task = get_task(db, task_id)
+    with db.read() as conn:
+        row = conn.execute("SELECT * FROM missions WHERE id = ? AND task_id = ?", (mission_id, task_id)).fetchone()
+        if row is None:
+            raise Error(f"Unknown mission {mission_id} for task {task_id}")
+        m = _mission_row_to_dict(row)
+        deps = [
+            {"id": r["id"], "status": r["status"], "result_summary": r["result_summary"]}
+            for r in conn.execute(
+                "SELECT m.id, m.status, m.result_summary FROM mission_dependencies d "
+                "JOIN missions m ON m.id = d.depends_on_mission_id WHERE d.mission_id = ? ORDER BY m.id",
+                (mission_id,),
+            )
+        ]
+        board_contracts = [
+            _board_row_to_dict(r)
+            for r in conn.execute(
+                "SELECT * FROM agent_board WHERE task_id = ? AND kind IN ('contract','decision') ORDER BY id DESC LIMIT 10",
+                (task_id,),
+            )
+        ]
+    report_cmd = (
+        f'aigov task mission report {mission_id} --task {task_id} '
+        f'--expected-revision {m["revision"]} --summary "<summary>" [--evidence path:line]'
+    )
+    return {
+        "banner": "[AIGOV MISSION BRIEF — COORDINATION CONTRACT, NOT AN OS SANDBOX]",
+        "task_id": task_id,
+        "task_title": task["title"],
+        "mission": m,
+        "dependencies": deps,
+        "relevant_board": list(reversed(board_contracts)),
+        "report_command": report_cmd,
+        "invariants": [
+            "L1/L2 rules in AGENTS.md and CI checks remain mandatory.",
+            "Stay strictly inside write_scope; report any required out-of-scope edits instead of modifying them.",
+            "Never self-accept or self-integrate; report evidence so the coordinator can verify and review.",
+        ],
+    }
+
+
+def format_mission_brief_markdown(brief: dict) -> str:
+    m = brief["mission"]
+    lines = [
+        brief["banner"],
+        f"# Mission {m['id']} ({m['role']}) — Task {brief['task_id']}: {brief['task_title']}",
+        f"- Status: `{m['status']}` (revision={m['revision']})",
+        f"- Objective: {m['objective']}",
+        f"- Read scope: {', '.join(f'`{g}`' for g in m['read_scope']) or 'unrestricted (read-only)'}",
+        f"- Write scope (contract only): {', '.join(f'`{g}`' for g in m['write_scope']) or 'none (read-only mission)'}",
+    ]
+    if m.get("worktree_path"):
+        lines.append(f"- Worktree: `{m['worktree_path']}` (branch `{m.get('branch')}`)")
+    if m.get("acceptance_criteria"):
+        lines.append("")
+        lines.append("## Acceptance Criteria")
+        for ac in m["acceptance_criteria"]:
+            lines.append(f"- [ ] {ac}")
+    if m.get("output_contract"):
+        lines.extend(["", "## Output Contract", m["output_contract"]])
+    if brief.get("dependencies"):
+        lines.append("")
+        lines.append("## Dependencies")
+        for d in brief["dependencies"]:
+            lines.append(f"- `{d['id']}` ({d['status']}): {d.get('result_summary') or ''}")
+    if brief.get("relevant_board"):
+        lines.append("")
+        lines.append("## Relevant Decisions & Contracts")
+        for b in brief["relevant_board"]:
+            lines.append(f"- [{b['id']}] ({b['kind']}/{b['topic']}): {b['content']}")
+    lines.extend([
+        "",
+        "## How to Report Back",
+        f"```bash\n{brief['report_command']}\n```",
+    ])
+    return "\n".join(lines) + "\n"
 
 
 def report_mission(

@@ -17,6 +17,7 @@ __all__ = [
     "alternate_instruction",
     "Entry",
     "Snapshot",
+    "WorkingTreeSnapshot",
     "RepoIdentity",
     "normalize_origin",
     "repo_identity",
@@ -220,6 +221,118 @@ class Snapshot:
             if SECRET.search(t):
                 continue
             yield p, t, e
+
+
+class WorkingTreeSnapshot:
+    """Non-destructive read-only snapshot overlaying working-tree edits & untracked files onto HEAD.
+
+    Intended strictly for local developer feedback ('aigov verify --working-tree');
+    never authoritative and strictly forbidden in CI.
+    """
+
+    def __init__(self, root):
+        self.root = repo_root(root)
+        self._head_snap: Snapshot | None = None
+        self.entries: dict[str, Entry] = {}
+        self._disk_paths: set[str] = set()
+        self.changed_paths: set[str] = set()
+
+        h = head_sha(self.root)
+        self.sha = f"WORKING_TREE@{h[:12]}" if h else "WORKING_TREE"
+        if h:
+            self._head_snap = Snapshot(self.root, "HEAD")
+            self.entries = dict(self._head_snap.entries)
+
+        status_res = run(
+            ["git", "-C", str(self.root), "status", "--porcelain=v1", "-z", "-uall"],
+            check=True,
+        )
+        records, _conflicts, _renames = _parse_porcelain_z(status_res.stdout)
+        for rec in records:
+            xy = rec["xy"]
+            rel = rec["path"]
+            orig = rec["orig_path"]
+            if orig:
+                try:
+                    safe_orig = safe_rel(orig)
+                    self.entries.pop(safe_orig, None)
+                    self.changed_paths.add(safe_orig)
+                except Error:
+                    pass
+            try:
+                safe_p = safe_rel(rel)
+            except Error:
+                continue
+            self.changed_paths.add(safe_p)
+            # Deleted from working tree
+            if xy[1] == "D" or (xy[0] == "D" and xy[1] == " "):
+                self.entries.pop(safe_p, None)
+                continue
+            try:
+                full = within(self.root, safe_p)
+            except Error:
+                # Symlink or unsafe path: record non-regular mode so checks handle/refuse it safely.
+                self.entries[safe_p] = Entry(safe_p, "0" * 40, "120000", 0)
+                self._disk_paths.add(safe_p)
+                continue
+            if not full.exists():
+                self.entries.pop(safe_p, None)
+                continue
+            if full.is_dir():
+                continue
+            st = full.stat()
+            mode = "100755" if (st.st_mode & 0o111) else "100644"
+            self.entries[safe_p] = Entry(safe_p, "working-tree", mode, st.st_size)
+            self._disk_paths.add(safe_p)
+
+    def __enter__(self) -> "WorkingTreeSnapshot":
+        return self
+
+    def __exit__(self, *exc) -> bool:
+        self.close()
+        return False
+
+    def close(self) -> None:
+        if self._head_snap is not None:
+            self._head_snap.close()
+            self._head_snap = None
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def read(self, path: str, max_bytes: int = 2_000_000) -> bytes:
+        e = self.entries.get(path)
+        if not e:
+            raise Error(f"Missing file in working tree snapshot: {path}")
+        if e.mode not in ("100644", "100755"):
+            raise Error(f"Non-regular file refused: {path}")
+        if e.size > max_bytes:
+            raise Error(f"File too large: {path}")
+        if path in self._disk_paths or self._head_snap is None:
+            full = within(self.root, path)
+            try:
+                data = full.read_bytes()
+            except OSError as err:
+                raise Error(f"Working tree read failed: {path}") from err
+            if len(data) > max_bytes:
+                raise Error(f"File too large: {path}")
+            return data
+        return self._head_snap.read(path, max_bytes=max_bytes)
+
+    def json(self, path: str):
+        return parse(self.read(path), path)
+
+    def text(self, path: str, max_bytes: int = 2_000_000) -> str:
+        try:
+            t = self.read(path, max_bytes).decode("utf-8")
+            if "\0" in t:
+                raise UnicodeError("binary")
+            return t
+        except UnicodeError as e:
+            raise Error(f"Non UTF-8/binary: {path}") from e
 
 
 @dataclass(frozen=True)

@@ -1,0 +1,28 @@
+# AIGOV v1.0.0-beta.1 — Local Pre-Commit Configuration
+#
+# Copy to `.pre-commit-config.yaml` in your repository and run `pre-commit install`.
+# Prerequisites:
+#   1. `aigov` installed on PATH (`pip install aigov==1.0.0b1`)
+#   2. Developer onboarded with trusted L1 policy:
+#        aigov onboard --team /path/to/team-policy.json
+#      (or AIGOV_TEAM=/path/to/team-policy.json exported in shell)
+#
+# Note: This local hook verifies the staged Git index (`--ref INDEX --partial-local`)
+# for instant pre-commit feedback. GitLab CI (`aigov verify --ci`) remains authoritative.
+
+repos:
+  - repo: local
+    hooks:
+      - id: aigov-verify-staged
+        name: AIGOV verify staged index
+        entry: aigov verify --ref INDEX --partial-local --ast-grep-mode auto
+        language: system
+        pass_filenames: false
+        stages: [pre-commit]
+
+# Alternative without the `pre-commit` framework — copy into `.git/hooks/pre-commit`
+# and `chmod +x .git/hooks/pre-commit`:
+#
+# #!/usr/bin/env bash
+# set -euo pipefail
+# exec aigov verify --ref INDEX --partial-local --ast-grep-mode auto

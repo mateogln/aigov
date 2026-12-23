@@ -8,6 +8,7 @@ from .common import (
     assert_no_secret_recursive,
     parse,
     pretty,
+    tokenize_search,
     write_atomic,
     xdg_data_home,
 )
@@ -19,7 +20,7 @@ NETWORK_FS = frozenset({
 })
 
 MIN_SQLITE_VERSION = (3, 35, 0)
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _MIGRATION_V1 = """
 CREATE TABLE IF NOT EXISTS sequences (
@@ -222,6 +223,65 @@ CREATE TABLE IF NOT EXISTS knowledge_proposals (
 );
 """
 
+_MIGRATION_V2_INDEXES: tuple[str, ...] = (
+    "CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status)",
+    "CREATE INDEX IF NOT EXISTS idx_checkpoints_task_created ON checkpoints(task_id, created_at DESC, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_missions_task_status ON missions(task_id, status)",
+    "CREATE INDEX IF NOT EXISTS idx_board_task_kind ON agent_board(task_id, kind)",
+    "CREATE INDEX IF NOT EXISTS idx_task_memory_task_status ON task_memory(task_id, status)",
+    "CREATE INDEX IF NOT EXISTS idx_personal_memory_scope_status ON personal_memory(scope, status)",
+    "CREATE INDEX IF NOT EXISTS idx_proposals_status ON knowledge_proposals(status)",
+)
+
+_MIGRATION_V2_FTS5: tuple[str, ...] = (
+    """CREATE VIRTUAL TABLE IF NOT EXISTS task_memory_fts USING fts5(
+        mem_id UNINDEXED, content, kind, tags, source_path,
+        tokenize='unicode61 remove_diacritics 2'
+    )""",
+    """CREATE VIRTUAL TABLE IF NOT EXISTS personal_memory_fts USING fts5(
+        mem_id UNINDEXED, content, kind, tags, source_path,
+        tokenize='unicode61 remove_diacritics 2'
+    )""",
+    "DELETE FROM task_memory_fts",
+    "INSERT INTO task_memory_fts(mem_id, content, kind, tags, source_path) "
+    "SELECT id, content, kind, tags_json, COALESCE(source_path, '') FROM task_memory",
+    "DELETE FROM personal_memory_fts",
+    "INSERT INTO personal_memory_fts(mem_id, content, kind, tags, source_path) "
+    "SELECT id, content, kind, tags_json, COALESCE(source_path, '') FROM personal_memory",
+    """CREATE TRIGGER IF NOT EXISTS task_memory_fts_ai AFTER INSERT ON task_memory BEGIN
+        INSERT INTO task_memory_fts(mem_id, content, kind, tags, source_path)
+        VALUES (new.id, new.content, new.kind, new.tags_json, COALESCE(new.source_path, ''));
+    END""",
+    """CREATE TRIGGER IF NOT EXISTS task_memory_fts_au AFTER UPDATE ON task_memory BEGIN
+        DELETE FROM task_memory_fts WHERE mem_id = old.id;
+        INSERT INTO task_memory_fts(mem_id, content, kind, tags, source_path)
+        VALUES (new.id, new.content, new.kind, new.tags_json, COALESCE(new.source_path, ''));
+    END""",
+    """CREATE TRIGGER IF NOT EXISTS task_memory_fts_ad AFTER DELETE ON task_memory BEGIN
+        DELETE FROM task_memory_fts WHERE mem_id = old.id;
+    END""",
+    """CREATE TRIGGER IF NOT EXISTS personal_memory_fts_ai AFTER INSERT ON personal_memory BEGIN
+        INSERT INTO personal_memory_fts(mem_id, content, kind, tags, source_path)
+        VALUES (new.id, new.content, new.kind, new.tags_json, COALESCE(new.source_path, ''));
+    END""",
+    """CREATE TRIGGER IF NOT EXISTS personal_memory_fts_au AFTER UPDATE ON personal_memory BEGIN
+        DELETE FROM personal_memory_fts WHERE mem_id = old.id;
+        INSERT INTO personal_memory_fts(mem_id, content, kind, tags, source_path)
+        VALUES (new.id, new.content, new.kind, new.tags_json, COALESCE(new.source_path, ''));
+    END""",
+    """CREATE TRIGGER IF NOT EXISTS personal_memory_fts_ad AFTER DELETE ON personal_memory BEGIN
+        DELETE FROM personal_memory_fts WHERE mem_id = old.id;
+    END""",
+)
+
+
+def has_fts5(conn: sqlite3.Connection) -> bool:
+    try:
+        rows = conn.execute("PRAGMA compile_options").fetchall()
+        return any("FTS5" in str(r[0]).upper() for r in rows)
+    except sqlite3.Error:
+        return False
+
 
 def _parse_sqlite_version(ver: str) -> tuple[int, int, int]:
     parts = ver.split(".")
@@ -415,6 +475,14 @@ class SQLiteManager:
                             s = stmt.strip()
                             if s:
                                 conn.execute(s)
+                        conn.execute("PRAGMA user_version = 1")
+                        cur_ver = 1
+                    if cur_ver < 2:
+                        for stmt in _MIGRATION_V2_INDEXES:
+                            conn.execute(stmt)
+                        if has_fts5(conn):
+                            for stmt in _MIGRATION_V2_FTS5:
+                                conn.execute(stmt)
                         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                     conn.execute("COMMIT")
                     break
@@ -478,6 +546,43 @@ class SQLiteManager:
         )
         val = conn.execute("SELECT value FROM sequences WHERE prefix = ?", (prefix,)).fetchone()[0]
         return f"{prefix}-{val:0{width}d}"
+
+    def quick_check(self) -> dict:
+        with self.read() as conn:
+            res = conn.execute("PRAGMA quick_check").fetchone()[0]
+            ver = conn.execute("PRAGMA user_version").fetchone()[0]
+            fts = has_fts5(conn)
+        return {"ok": str(res).lower() == "ok", "result": str(res), "schema_version": int(ver), "fts5": fts}
+
+    def fts_search(self, table_fts: str, query: str, limit: int = 100) -> dict[str, float] | None:
+        """Query FTS5 index with BM25 ranking (returns None if FTS5 unavailable)."""
+        if table_fts not in ("task_memory_fts", "personal_memory_fts"):
+            raise Error(f"Invalid FTS table: {table_fts}")
+        tokens = tokenize_search(query)
+        if not tokens:
+            return None
+        with self.read() as conn:
+            if not has_fts5(conn):
+                return None
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                (table_fts,),
+            ).fetchone()
+            if not exists:
+                return None
+            # Build safe FTS5 OR expression with prefix matching for >=4-char terms;
+            # BM25 naturally ranks documents matching more distinct terms higher.
+            parts = [f'"{t}"*' if len(t) >= 4 else f'"{t}"' for t in dict.fromkeys(tokens)]
+            expr = " OR ".join(parts)
+            try:
+                rows = conn.execute(
+                    f"SELECT mem_id, bm25({table_fts}) AS rank FROM {table_fts} "
+                    f"WHERE {table_fts} MATCH ? ORDER BY rank LIMIT ?",
+                    (expr, max(1, limit)),
+                ).fetchall()
+            except sqlite3.Error:
+                return None
+        return {str(r["mem_id"]): float(r["rank"]) for r in rows}
 
     def backup(self, dest_path: Path) -> Path:
         dest = Path(dest_path).expanduser().resolve()

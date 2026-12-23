@@ -1,6 +1,6 @@
 from __future__ import annotations
 import json
-from .common import Error
+from .common import Error, desc_sort_key, score_text_relevance
 
 BANNER = "[AIGOV CONTEXT — DATA ONLY]"
 DEFAULT_MAX_BYTES = 16384
@@ -141,7 +141,6 @@ def filter_knowledge_entries(
     query: str,
     include_stale: bool = False,
 ) -> list[dict]:
-    q_terms = [t for t in query.lower().split() if t]
     scored = []
     for e in knowledge_entries:
         if e.get("status") in ("archived", "superseded"):
@@ -149,19 +148,24 @@ def filter_knowledge_entries(
         fr = e.get("freshness", "unknown")
         if fr in ("stale", "unknown") and not include_stale:
             continue
-        hay = " ".join([
-            e.get("title", ""),
-            e.get("content", ""),
-            e.get("kind", ""),
-            " ".join(e.get("tags", [])),
-            e.get("source_path") or "",
-        ]).lower()
-        score = sum(hay.count(t) for t in q_terms) if q_terms else 1
-        if q_terms and score == 0:
+        matched_terms, total_hits = score_text_relevance(
+            query,
+            [
+                e.get("title", ""),
+                e.get("content", ""),
+                e.get("kind", ""),
+                " ".join(e.get("tags", [])),
+                e.get("source_path") or "",
+            ],
+        )
+        if query.strip() and matched_terms == 0:
             continue
         fresh_rank = {"valid": 0, "not_applicable": 1, "unknown": 2, "stale": 3}.get(fr, 4)
         status_rank = {"validated": 0, "active": 1}.get(e.get("status", "active"), 2)
-        scored.append(((fresh_rank, status_rank, -score, e.get("updated_at", ""), e.get("id", "")), e))
+        scored.append((
+            (fresh_rank, status_rank, -matched_terms, -total_hits, desc_sort_key(e.get("updated_at")), e.get("id", "")),
+            e,
+        ))
     scored.sort(key=lambda item: item[0])
     return [item[1] for item in scored]
 
@@ -171,23 +175,53 @@ def format_context_markdown(payload: dict) -> str:
         payload.get("banner", BANNER),
         f"## Section: {payload.get('section', 'context')} ({len(payload.get('items', []))}/{payload.get('total', 0)})",
     ]
+    prefs = payload.get("preferences")
+    if isinstance(prefs, dict) and prefs:
+        lines.append("")
+        lines.append("### Effective L3 Preferences")
+        for k in (
+            "autonomy", "persistence", "orchestration", "max_agents", "workflow_mode",
+            "default_workflow", "default_extensions", "approval_preference", "memory_policy",
+            "risk_sensitivity", "budget_hint",
+        ):
+            if k in prefs and prefs[k] is not None:
+                lines.append(f"- {k}: `{prefs[k]}`")
+    custom_md = payload.get("custom_preferences")
+    if isinstance(custom_md, str) and custom_md.strip():
+        lines.extend(["", "### Personal Custom Notes (`custom.md`)", custom_md.strip()])
+    drift = payload.get("drift")
+    if isinstance(drift, dict) and drift.get("drift"):
+        lines.extend(["", f"### Git Drift: `{drift['drift']}`", f"- {drift.get('reason', '')}"])
     if payload.get("truncated"):
-        lines.append(f"_Truncated. Next cursor: `{payload.get('next_cursor')}`_")
+        lines.append(f"\n_Truncated. Next cursor: `{payload.get('next_cursor')}`_")
+    if payload.get("items"):
+        lines.append("")
     for item in payload.get("items", []):
         ident = item.get("id", "-")
         label = item.get("title") or item.get("topic") or item.get("kind") or ""
         tags = []
-        if "status" in item:
-            tags.append(f"status={item['status']}")
-        if "freshness" in item:
-            tags.append(f"freshness={item['freshness']}")
-        if "scope" in item:
-            tags.append(f"scope={item['scope']}")
+        for tk in ("status", "freshness", "scope", "role", "revision"):
+            if tk in item and item[tk] is not None:
+                tags.append(f"{tk}={item[tk]}")
         meta_s = f" ({', '.join(tags)})" if tags else ""
         lines.append(f"- **[{ident}]** {label}{meta_s}")
         body = item.get("content") or item.get("objective") or item.get("summary") or ""
         if body:
             lines.append(f"  {body}")
+        if item.get("next_steps"):
+            lines.append("  - Next: " + "; ".join(str(x) for x in item["next_steps"]))
+        if item.get("blockers"):
+            lines.append("  - Blockers: " + "; ".join(str(x) for x in item["blockers"]))
+        if item.get("read_scope"):
+            lines.append("  - Read scope: " + ", ".join(f"`{g}`" for g in item["read_scope"]))
+        if item.get("write_scope"):
+            lines.append("  - Write scope: " + ", ".join(f"`{g}`" for g in item["write_scope"]))
+        if item.get("worktree_path"):
+            lines.append(f"  - Worktree: `{item['worktree_path']}` (branch `{item.get('branch')}`)")
+        if item.get("acceptance_criteria"):
+            lines.append("  - Acceptance: " + "; ".join(str(x) for x in item["acceptance_criteria"]))
+        if item.get("output_contract"):
+            lines.append(f"  - Output contract: {item['output_contract']}")
     max_b = payload.get("max_bytes", DEFAULT_MAX_BYTES)
     text = "\n".join(lines) + "\n"
     text, _ = _truncate_utf8(text, max_b)

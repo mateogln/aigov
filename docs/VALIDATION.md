@@ -1,19 +1,19 @@
-# Validation, traçabilité et limites résiduelles — AIGOV v0.6.0
+# Validation, traçabilité et limites résiduelles — AIGOV v1.0.0-beta.1 (`1.0.0b1`)
 
 ## 1. Distinction des niveaux de preuve
 
 | Catégorie | État réel dans cette livraison |
 |---|---|
-| **Capacités réellement implémentées** | Intégralité de v0.2 → v0.6 en Python 3.11+ stdlib uniquement (`dependencies = []`), DAG acyclique strict (niveaux 0→5), zéro placeholder/squelette. |
-| **Comportements vérifiés par tests automatisés** | **47/47 tests unitaires et d'intégration hors-ligne verts** (`PYTHONPATH=src python3 -m unittest discover -s tests -v`), démo complète `examples/demo.sh` verte, test AST vérifiant l'absence de cycle d'import. |
-| **Intégrations externes expérimentalement qualifiées** | **G0-01** (`opencode v2.6.7` CLI flags & service status), **G0-02 partiel** (`opencode debug config --standalone` hors-ligne), **G0-07** (SQLite `3.45.1` sur `ext4`, 4 processus concurrents 60/60), **G0-11** (`ast-grep 0.51.4` équivalence exacte unitaire vs batch). |
-| **Capacités restant à qualifier en environnement cible** | **G0-02** (service partagé & session live), **G0-03**, **G0-04**, **G0-05** (tests négatifs multi-outils LLM), **G0-06** (2 sessions OpenCode sur même worktree), **G0-08**, **G0-09**, **G0-10**. |
+| **Capacités réellement implémentées** | Intégralité de v0.2 → v0.6 + les 6 chantiers entreprise `1.0.0b1` (skill opérationnel `@aigov-workspace`, `context brief`, skills Markdown natifs + ressources, `verify --working-tree`, `default_team_policy`, cycle de vie strict des tâches & `task step` & `mission brief`, SQLite schema v2 + FTS5 + cache AST, `aigov onboard`, template GitLab CI durci) en Python 3.11+ stdlib uniquement (`dependencies = []`), DAG acyclique strict (niveaux 0→5). |
+| **Comportements vérifiés par tests automatisés** | **68/68 tests unitaires, d'intégration et de montée en charge (dépôt synthétique 2 000 fichiers) verts** (`PYTHONPATH=src python3 -m unittest discover -s tests -v`), démo complète `examples/demo.sh` verte, test AST vérifiant l'absence de cycle d'import. |
+| **Intégrations externes expérimentalement qualifiées** | **G0-01** (`opencode v2.6.7` CLI flags & service status), **G0-02 partiel** (`opencode debug config --standalone` hors-ligne), **G0-07** (SQLite `3.45.1` sur `ext4`, schema v2, FTS5 actif, `quick_check=ok`, 4 processus concurrents 60/60), **G0-11** (`ast-grep 0.51.4` équivalence exacte unitaire vs batch). |
+| **Capacités restant à qualifier en environnement cible** | **G0-02** (service partagé & session live), **G0-03**, **G0-04**, **G0-05** (tests négatifs multi-outils LLM via `scripts/run_gate0.py --live-provider --model ...`), **G0-06** (2 sessions OpenCode sur même worktree), **G0-08**, **G0-09**, **G0-10**. |
 
 ## 2. Résultats réels des tests
 
-- Baseline v0.1.0 avant modification : `18/18 OK` (1.590s) + `examples/demo.sh` OK.
-- Suite complète v0.6.0 : `47/47 OK` (7.476s en dev ; 7.342s depuis l'archive extraite installée en venv sans `PYTHONPATH`) sur Python `3.12.3`, SQLite `3.45.1`, Git `2.43.0`, Linux `x86_64`.
-- Validation d'archive propre : extraite dans `/tmp/aigov-clean-verify`, installée via `pip install --no-build-isolation --no-deps .` dans un venv dédié (`aigov-cli 0.6.0`, aucune dépendance runtime requise), `aigov --version` → `0.6.0`, `47/47 OK` sans `PYTHONPATH`, `bash examples/demo.sh` OK, parcours CLI complet depuis le binaire `aigov` installé (`workspace setup`, `workflow suggest`, `task new`/`checkpoint`/`resume`, `memory add`/`check`, `context show`, `workspace doctor`) OK. (Les paquets `rclpy`/`ament`/`ros*` éventuellement listés par `pip list` proviennent uniquement de l'environnement ROS préexistant de l'hôte.)
+- Baseline v0.1.0 avant modification : `18/18 OK` (1.590s).
+- Suite complète v0.6.0 : `47/47 OK` (7.476s).
+- Suite complète **v1.0.0b1 (`1.0.0-beta.1`)** : **`68/68 OK`** (incluant `tests/test_v10_beta_enterprise.py` : 21 tests entreprise + benchmark 2 000 fichiers) sur Python `3.12.3`, SQLite `3.45.1`, Git `2.43.0`, Linux `x86_64`, plus validation en environnement virtuel propre sans `PYTHONPATH` et `bash examples/demo.sh` vert.
 
 ### Adaptation explicite de 3 tests historiques v0.1.0 (invariants v0.2–v0.6)
 

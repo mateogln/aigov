@@ -1,5 +1,5 @@
 from __future__ import annotations
-import datetime, fnmatch, hashlib, json, os, re, subprocess, tempfile
+import datetime, fnmatch, hashlib, json, os, re, subprocess, tempfile, unicodedata
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
 
@@ -264,3 +264,46 @@ def deep_merge(base: dict, override: dict, concat_lists: bool = False) -> dict:
         else:
             result[k] = v
     return result
+
+
+def strip_accents(text: str) -> str:
+    """Fold Unicode accents/diacritics to ASCII-like base characters for FR/EN search."""
+    decomposed = unicodedata.normalize("NFKD", text)
+    return "".join(c for c in decomposed if not unicodedata.combining(c))
+
+
+def tokenize_search(text: str) -> list[str]:
+    """Return accent-folded lowercase word tokens."""
+    return re.findall(r"[a-z0-9_]+", strip_accents(text).lower())
+
+
+def score_text_relevance(query: str, fields: list[str]) -> tuple[int, int]:
+    """Compute (distinct_matched_terms, total_term_hits) with accent folding and word boundaries."""
+    q_terms = list(dict.fromkeys(tokenize_search(query)))
+    if not q_terms:
+        return (1, 1)
+    hay_norm = strip_accents(" ".join(f for f in fields if f)).lower()
+    hay_tokens = tokenize_search(hay_norm)
+    token_counts: dict[str, int] = {}
+    for tok in hay_tokens:
+        token_counts[tok] = token_counts.get(tok, 0) + 1
+    matched_terms = 0
+    total_hits = 0
+    for term in q_terms:
+        exact = token_counts.get(term, 0)
+        if exact > 0:
+            matched_terms += 1
+            total_hits += exact * 2
+        elif len(term) >= 4:
+            # Prefix match on longer terms (e.g. 'securit' matches 'securite')
+            pref_hits = sum(cnt for tok, cnt in token_counts.items() if tok.startswith(term))
+            if pref_hits > 0:
+                matched_terms += 1
+                total_hits += pref_hits
+    return (matched_terms, total_hits)
+
+
+def desc_sort_key(iso_ts: str | None) -> tuple[int, ...]:
+    """Invert an ISO-8601 timestamp string for descending lexicographical ordering."""
+    s = iso_ts or ""
+    return tuple(-ord(c) for c in s)

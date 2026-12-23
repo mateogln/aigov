@@ -1,7 +1,16 @@
 from __future__ import annotations
 import json
 from pathlib import Path
-from .common import Error, assert_no_secret_recursive, safe_rel, text_clean, utc_now
+from .common import (
+    ConflictError,
+    Error,
+    assert_no_secret_recursive,
+    desc_sort_key,
+    safe_rel,
+    score_text_relevance,
+    text_clean,
+    utc_now,
+)
 from .knowledge import verify_freshness
 from .repository import head_sha, repo_identity, working_tree_state
 from .storage import SQLiteManager, check_row_clean, expect_revision
@@ -110,12 +119,8 @@ def add_memory(
             trow = conn.execute("SELECT revision FROM tasks WHERE id = ?", (task_id,)).fetchone()
             if trow is None:
                 raise Error(f"Unknown task: {task_id}")
-            if expected_revision is not None:
-                rc = conn.execute(
-                    "UPDATE tasks SET revision=revision+1, updated_at=? WHERE id=? AND revision=?",
-                    (now, task_id, expected_revision),
-                ).rowcount
-                expect_revision(rc, conn, "tasks", task_id, expected_revision)
+            if expected_revision is not None and int(trow["revision"]) != expected_revision:
+                raise ConflictError(task_id, expected_revision, int(trow["revision"]))
             mid = db.next_id(conn, "MEM")
             conn.execute(
                 """INSERT INTO task_memory(
@@ -188,9 +193,9 @@ def list_memories(
     return [_row_to_dict(r, scope) for r in rows]
 
 
-def check_memories(entries: list[dict], repo_root: Path | None) -> list[dict]:
-    dirty = None
-    if repo_root is not None:
+def check_memories(entries: list[dict], repo_root: Path | None, dirty_paths: list[str] | None = None) -> list[dict]:
+    dirty = dirty_paths
+    if dirty is None and repo_root is not None:
         wt = working_tree_state(repo_root)
         if wt["coverage_status"] != "unverifiable":
             dirty = wt["dirty_paths"]
@@ -208,24 +213,33 @@ def search_memories(
     include_stale: bool = False,
     include_candidates: bool = False,
     limit: int = 20,
+    fts_ranks: dict[str, float] | None = None,
+    dirty_paths: list[str] | None = None,
 ) -> list[dict]:
-    q_terms = [t for t in query.lower().split() if t]
-    enriched = check_memories(entries, repo_root)
+    enriched = check_memories(entries, repo_root, dirty_paths=dirty_paths)
     scored = []
     for e in enriched:
-        if e["status"] == "archived" or e["status"] == "superseded":
+        if e["status"] in ("archived", "superseded"):
             continue
         if e["status"] == "candidate" and not include_candidates:
             continue
         if e["freshness"] in ("stale", "unknown") and not include_stale:
             continue
-        hay = " ".join([e["content"], e["kind"], " ".join(e.get("tags", [])), e.get("source_path") or ""]).lower()
-        score = sum(hay.count(t) for t in q_terms) if q_terms else 1
-        if q_terms and score == 0:
+        matched_terms, total_hits = score_text_relevance(
+            query,
+            [e["content"], e["kind"], " ".join(e.get("tags", [])), e.get("source_path") or ""],
+        )
+        fts_rank = (fts_ranks or {}).get(e["id"])
+        if query.strip() and matched_terms == 0 and fts_rank is None:
             continue
         fresh_rank = {"valid": 0, "not_applicable": 1, "unknown": 2, "stale": 3}.get(e["freshness"], 4)
         status_rank = {"validated": 0, "active": 1, "candidate": 2}.get(e["status"], 3)
-        scored.append(((fresh_rank, status_rank, -score, e["updated_at"], e["id"]), e))
+        # Prioritize freshness, editorial status, multi-term match count, BM25/hit count, then NEWEST first.
+        bm25_sort = fts_rank if fts_rank is not None else 0.0
+        scored.append((
+            (fresh_rank, status_rank, -matched_terms, bm25_sort, -total_hits, desc_sort_key(e["updated_at"]), e["id"]),
+            e,
+        ))
     scored.sort(key=lambda item: item[0])
     return [item[1] for item in scored[: max(1, limit)]]
 

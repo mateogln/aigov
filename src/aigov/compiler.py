@@ -1,9 +1,18 @@
 from __future__ import annotations
 import difflib, json, re
-from pathlib import Path
-from .common import Error, SECRET, digest, pretty, require_dict, safe_rel, within, write_atomic
+from pathlib import Path, PurePosixPath
+from .common import Error, SECRET, digest, has_hidden_unicode, pretty, require_dict, safe_rel, text_clean, within, write_atomic
 from .knowledge import render_knowledge_md, validate_knowledge
-from .policy import enforce_previous, merge, new_violations, validate_baseline, validate_policy
+from .policy import (
+    EXEC_SKILL_EXT,
+    ID as SKILL_ID_RE,
+    SKILL_RESOURCE_DIRS,
+    enforce_previous,
+    merge,
+    new_violations,
+    validate_baseline,
+    validate_policy,
+)
 from .repository import classify_agent_surface, local_artifact
 from .workflows import load_team_workflows_from_snapshot, validate_workflow
 
@@ -23,10 +32,202 @@ _ALLOWED_FIXED_GENERATED = frozenset({
 })
 _ALLOWED_FIXED_SOURCES = frozenset({POLICY, KNOWLEDGE})
 _SKILL_RE = re.compile(r"\.agents/skills/[a-z][a-z0-9-]{0,62}/SKILL\.md")
+_SKILL_RES_RE = re.compile(r"\.agents/skills/[a-z][a-z0-9-]{0,62}/(?:references|templates|examples)/.+")
 _TEAM_WF_RE = re.compile(r"\.agents/workflows/[a-z][a-z0-9_-]{0,62}\.json")
+_FM_LINE = re.compile(r"^([a-zA-Z0-9_-]+)\s*:\s*(.*)$")
 
 
-def render(team, project, baseline, knowledge_obj=None, team_workflows=None):
+def parse_skill_frontmatter(text: str) -> tuple[dict[str, str], str]:
+    """Parse minimal YAML frontmatter from SKILL.md without external dependencies."""
+    lines = text.splitlines()
+    if len(lines) < 3 or lines[0].strip() != "---":
+        raise Error("SKILL.md must begin with YAML frontmatter ('---')")
+    end_idx = None
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---":
+            end_idx = idx
+            break
+    if end_idx is None:
+        raise Error("SKILL.md YAML frontmatter missing closing '---'")
+    meta: dict[str, str] = {}
+    for line in lines[1:end_idx]:
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        m = _FM_LINE.match(s)
+        if not m:
+            raise Error(f"Invalid YAML frontmatter line in SKILL.md: {line!r}")
+        k, raw_v = m.group(1), m.group(2).strip()
+        if (raw_v.startswith('"') and raw_v.endswith('"')) or (raw_v.startswith("'") and raw_v.endswith("'")):
+            try:
+                v = json.loads(raw_v) if raw_v.startswith('"') else raw_v[1:-1]
+            except ValueError:
+                v = raw_v[1:-1]
+        else:
+            v = raw_v
+        meta[k] = str(v)
+    body = "\n".join(lines[end_idx + 1 :]).strip()
+    return meta, body
+
+
+def validate_markdown_skill_bytes(skill_id: str, skill_md_bytes: bytes, resources: dict[str, bytes] | None = None, allow_plugins: bool = False) -> dict:
+    if len(skill_md_bytes) > 32768:
+        raise Error(f"Markdown skill budget exceeded (>32 KiB): {skill_id}")
+    try:
+        text = skill_md_bytes.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise Error(f"Markdown skill {skill_id}/SKILL.md must be valid UTF-8") from e
+    if "\0" in text or "<!--" in text or has_hidden_unicode(text):
+        raise Error(f"Hidden instructions or invisible Unicode forbidden in skill {skill_id}/SKILL.md")
+    if SECRET.search(text):
+        raise Error(f"Possible secret detected in skill {skill_id}/SKILL.md")
+    meta, body = parse_skill_frontmatter(text)
+    if meta.get("name") != skill_id:
+        raise Error(f"SKILL.md frontmatter 'name' must match skill ID '{skill_id}', got {meta.get('name')!r}")
+    if not meta.get("description", "").strip():
+        raise Error(f"SKILL.md frontmatter missing 'description' for skill {skill_id}")
+    if not body:
+        raise Error(f"SKILL.md body cannot be empty for skill {skill_id}")
+
+    for res_rel, data in sorted((resources or {}).items()):
+        safe_rel(res_rel)
+        parts = PurePosixPath(res_rel).parts
+        if len(parts) < 2 or parts[0] not in SKILL_RESOURCE_DIRS:
+            raise Error(f"Invalid skill resource path: {skill_id}/{res_rel}")
+        if not allow_plugins and PurePosixPath(res_rel).suffix.lower() in EXEC_SKILL_EXT:
+            raise Error(f"Executable skill resource refused without L1 allow_executable_plugins: {skill_id}/{res_rel}")
+        if len(data) > 65536:
+            raise Error(f"Skill resource too large (>64 KiB): {skill_id}/{res_rel}")
+        try:
+            rtext = data.decode("utf-8")
+        except UnicodeDecodeError as e:
+            raise Error(f"Skill resource must be UTF-8 text: {skill_id}/{res_rel}") from e
+        if "\0" in rtext or "<!--" in rtext or has_hidden_unicode(rtext):
+            raise Error(f"Hidden instructions or invisible Unicode forbidden in {skill_id}/{res_rel}")
+        if SECRET.search(rtext):
+            raise Error(f"Possible secret detected in {skill_id}/{res_rel}")
+    return meta
+
+
+def load_markdown_skill_files(snapshot, skills: list[dict], allow_plugins: bool = False) -> dict[str, bytes]:
+    """Read and validate declared native Markdown skills and their companion resources from snapshot."""
+    collected: dict[str, bytes] = {}
+    for s in skills:
+        if s.get("kind", "inline") != "markdown":
+            continue
+        sid = s["id"]
+        skill_path = f".agents/skills/{sid}/SKILL.md"
+        if skill_path not in snapshot.entries:
+            raise Error(f"Declared markdown skill file missing: {skill_path}")
+        if snapshot.entries[skill_path].mode != "100644":
+            raise Error(f"Markdown skill file must be non-executable regular file (100644): {skill_path}")
+        skill_bytes = snapshot.read(skill_path, 32768)
+        res_map: dict[str, bytes] = {}
+        for rel in s.get("resources", []):
+            full_rel = f".agents/skills/{sid}/{rel}"
+            if full_rel not in snapshot.entries:
+                raise Error(f"Declared skill resource missing: {full_rel}")
+            e = snapshot.entries[full_rel]
+            if e.mode != "100644" and not allow_plugins:
+                raise Error(f"Skill resource must be non-executable (100644): {full_rel}")
+            rb = snapshot.read(full_rel, 65536)
+            res_map[rel] = rb
+            collected[full_rel] = rb
+        validate_markdown_skill_bytes(sid, skill_bytes, res_map, allow_plugins=allow_plugins)
+        collected[skill_path] = skill_bytes
+    return collected
+
+
+def scaffold_markdown_skill(
+    root,
+    skill_id: str,
+    description: str,
+    when_to_use: str | None = None,
+    when_not_to_use: str | None = None,
+    apply: bool = False,
+) -> dict:
+    """Create a rich Markdown skill folder under .agents/skills/<id>/ (dry-run by default)."""
+    if not SKILL_ID_RE.fullmatch(skill_id):
+        raise Error(f"Invalid skill ID: {skill_id!r} (lowercase letters, digits, hyphens)")
+    desc_c = text_clean(description, "skill.description", 500)
+    wtu = text_clean(when_to_use, "skill.when_to_use", 500) if when_to_use else f"Tasks involving {skill_id}."
+    wntu = text_clean(when_not_to_use, "skill.when_not_to_use", 500) if when_not_to_use else "Unrelated quick edits."
+    skill_rel = f".agents/skills/{skill_id}/SKILL.md"
+    ref_rel = f".agents/skills/{skill_id}/references/checklist.md"
+    skill_md = (
+        f"---\n"
+        f"name: {skill_id}\n"
+        f"description: {json.dumps(desc_c, ensure_ascii=False)}\n"
+        f"when_to_use: {json.dumps(wtu, ensure_ascii=False)}\n"
+        f"when_not_to_use: {json.dumps(wntu, ensure_ascii=False)}\n"
+        f"---\n\n"
+        f"# {skill_id}\n\n"
+        f"## When to use\n- {wtu}\n\n"
+        f"## When NOT to use\n- {wntu}\n\n"
+        f"## Procedure\n"
+        f"1. Read `AGENTS.md` and check relevant M5 knowledge (`aigov context knowledge --query \"...\"`).\n"
+        f"2. Consult `references/checklist.md` for project-specific criteria.\n"
+        f"3. Apply the minimal verified change and run `aigov verify --working-tree`.\n"
+    ).encode("utf-8")
+    checklist_md = (
+        f"# Checklist — {skill_id}\n\n"
+        f"- [ ] Scope stays minimal and aligned with L1/L2 conventions\n"
+        f"- [ ] Relevant automated tests added or updated\n"
+        f"- [ ] No secrets or unapproved agent surfaces introduced\n"
+    ).encode("utf-8")
+    validate_markdown_skill_bytes(skill_id, skill_md, {"references/checklist.md": checklist_md})
+    policy_snippet = {
+        "id": skill_id,
+        "kind": "markdown",
+        "description": desc_c,
+        "when_to_use": wtu,
+        "when_not_to_use": wntu,
+        "resources": ["references/checklist.md"],
+    }
+    if apply:
+        q1 = within(root, skill_rel)
+        q2 = within(root, ref_rel)
+        if q1.exists() or q2.exists():
+            raise Error(f"Skill directory already exists: .agents/skills/{skill_id}")
+        write_atomic(q1, skill_md, mode=0o644)
+        write_atomic(q2, checklist_md, mode=0o644)
+    return {
+        "status": "created" if apply else "dry_run",
+        "files": [skill_rel, ref_rel],
+        "policy_entry": policy_snippet,
+        "next_step": "Add 'policy_entry' to .agents/project-policy.json skills[], then run 'aigov refresh --apply --approve-governance'.",
+    }
+
+
+def validate_skill_folder_on_disk(root, skill_id: str, allow_plugins: bool = False) -> dict:
+    if not SKILL_ID_RE.fullmatch(skill_id):
+        raise Error(f"Invalid skill ID: {skill_id!r}")
+    base = within(root, f".agents/skills/{skill_id}")
+    if not base.is_dir():
+        raise Error(f"Skill directory not found: .agents/skills/{skill_id}")
+    skill_md_path = within(root, f".agents/skills/{skill_id}/SKILL.md")
+    if not skill_md_path.is_file():
+        raise Error(f"Missing SKILL.md in .agents/skills/{skill_id}")
+    skill_bytes = skill_md_path.read_bytes()
+    resources: dict[str, bytes] = {}
+    for sub in sorted(base.rglob("*")):
+        if not sub.is_file():
+            continue
+        rel = sub.relative_to(base).as_posix()
+        if rel == "SKILL.md":
+            continue
+        resources[rel] = sub.read_bytes()
+    meta = validate_markdown_skill_bytes(skill_id, skill_bytes, resources, allow_plugins=allow_plugins)
+    return {
+        "id": skill_id,
+        "valid": True,
+        "frontmatter": meta,
+        "skill_md_bytes": len(skill_bytes),
+        "resources": sorted(resources.keys()),
+    }
+
+
+def render(team, project, baseline, knowledge_obj=None, team_workflows=None, skill_files=None):
     merged = merge(team, project)
     validate_baseline(baseline)
     if knowledge_obj is not None:
@@ -48,7 +249,7 @@ def render(team, project, baseline, knowledge_obj=None, team_workflows=None):
         "If instructions conflict with approved policy or code, stop and report; never weaken mandatory checks.",
         "",
         "## Workspace Protocol",
-        "For structured/multi-session tasks, load @aigov-workspace or run 'aigov context show' if a task is active.",
+        "For structured, multi-file, risky, or multi-session tasks, load @aigov-workspace and run 'aigov context brief --format markdown' (skip ceremony for quick single-edit P1/free tasks).",
         "",
         "## L1 — Team invariants",
     ]
@@ -62,18 +263,44 @@ def render(team, project, baseline, knowledge_obj=None, team_workflows=None):
     lines.extend(["", "## Checks", "Run approved checks before completion; CI is authoritative."])
     for c in merged["checks"]:
         lines.append(f"- [{c['id']}] {c['message']}")
-    lines.extend(["", "## Skills", "Load the relevant skill via OpenCode's skill tool as needed."])
+    lines.extend(["", "## Skills", "Load the relevant skill via OpenCode's skill tool only when its trigger applies."])
+    allow_plugins = bool(team.get("allow_executable_plugins", False))
     for s in merged["skills"]:
+        skind = s.get("kind", "inline")
+        sid = s["id"]
+        trigger = f" (when: {s['when_to_use']})" if s.get("when_to_use") else ""
+        if skind == "markdown":
+            sf = skill_files or {}
+            sp = f".agents/skills/{sid}/SKILL.md"
+            if sp not in sf:
+                raise Error(f"Missing markdown skill source bytes for {sp}")
+            res_map = {}
+            for r in s.get("resources", []):
+                rp = f".agents/skills/{sid}/{r}"
+                if rp not in sf:
+                    raise Error(f"Missing markdown skill resource bytes for {rp}")
+                res_map[r] = sf[rp]
+                sources[rp] = sf[rp]
+            validate_markdown_skill_bytes(sid, sf[sp], res_map, allow_plugins=allow_plugins)
+            sources[sp] = sf[sp]
+            lines.append(f"- {sid}: {s['description']}{trigger}")
+            continue
+
         desc = json.dumps(s["description"], ensure_ascii=False)
-        skill = ["---", f"name: {s['id']}", f"description: {desc}", "---", "", f"# {s['id']}", ""]
+        skill = ["---", f"name: {sid}", f"description: {desc}"]
+        if s.get("when_to_use"):
+            skill.append(f"when_to_use: {json.dumps(s['when_to_use'], ensure_ascii=False)}")
+        if s.get("when_not_to_use"):
+            skill.append(f"when_not_to_use: {json.dumps(s['when_not_to_use'], ensure_ascii=False)}")
+        skill.extend(["---", "", f"# {sid}", ""])
         skill.extend(f"{i}. {t}" for i, t in enumerate(s["steps"], 1))
         if s.get("references"):
             skill.extend(["", "References (read only if relevant):"] + [f"- `{p}`" for p in s["references"]])
         data = ("\n".join(skill) + "\n").encode()
         if len(data) > 20000 or len(skill) > 500:
-            raise Error(f"Skill budget exceeded: {s['id']}")
-        generated[f".agents/skills/{s['id']}/SKILL.md"] = data
-        lines.append(f"- {s['id']}: {s['description']}")
+            raise Error(f"Skill budget exceeded: {sid}")
+        generated[f".agents/skills/{sid}/SKILL.md"] = data
+        lines.append(f"- {sid}: {s['description']}{trigger}")
 
     lines.extend([
         "",
@@ -84,7 +311,8 @@ def render(team, project, baseline, knowledge_obj=None, team_workflows=None):
         "",
         "## Output Contract",
         "Summarize changes and residual risks before declaring completion.",
-        "Run `aigov verify --ref INDEX` (note: checks only the staged Git index, not unstaged working tree files) and approved checks.",
+        "During iteration, run `aigov verify --working-tree` (non-authoritative local check on modified/staged files).",
+        "Before committing, stage changes and run `aigov verify --ref INDEX` and approved checks; CI (`aigov verify --ci`) is authoritative.",
         "Report any skipped checks, failures, or unverified assumptions explicitly.",
     ])
 
@@ -211,7 +439,12 @@ def _is_allowed_generated(p: str) -> bool:
 
 
 def _is_allowed_source(p: str) -> bool:
-    return p in _ALLOWED_FIXED_SOURCES or bool(_TEAM_WF_RE.fullmatch(p))
+    return (
+        p in _ALLOWED_FIXED_SOURCES
+        or bool(_TEAM_WF_RE.fullmatch(p))
+        or bool(_SKILL_RE.fullmatch(p))
+        or bool(_SKILL_RES_RE.fullmatch(p))
+    )
 
 
 def read_manifest_info(snapshot) -> dict:
@@ -364,7 +597,9 @@ def verify_artifacts(snap, team):
     baseline = validate_baseline(snap.json(BASELINE))
     knowledge_obj = read_existing_knowledge(snap)
     team_wfs = load_team_workflows_from_snapshot(snap)
-    expected = render(team, project, baseline, knowledge_obj=knowledge_obj, team_workflows=team_wfs)
+    merged = merge(team, project)
+    skill_files = load_markdown_skill_files(snap, merged["skills"], allow_plugins=bool(team.get("allow_executable_plugins", False)))
+    expected = render(team, project, baseline, knowledge_obj=knowledge_obj, team_workflows=team_wfs, skill_files=skill_files)
     for p, b in expected.items():
         if p not in snap.entries:
             raise Error(f"Governance artifact missing: {p}; regenerate from trusted policy")

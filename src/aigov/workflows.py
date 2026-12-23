@@ -11,6 +11,7 @@ from .common import (
     pretty,
     require_dict,
     string,
+    strip_accents,
     text_clean,
     write_atomic,
     xdg_config_home,
@@ -701,39 +702,65 @@ def format_catalog(catalog: dict[str, dict], fmt: str = "json"):
     return "\n".join(lines) + "\n"
 
 
+_DOMAIN_SIGNALS: dict[str, tuple[tuple[str, int], ...]] = {
+    "builtin/debug": (
+        (r"\b(?:bug|bugs|fix|fixes|crash|crashes|error|errors|erreur|erreurs|corrig\w*|panne|regression|debug|echec|fail|failing|broken|stacktrace|traceback)\b", 3),
+        (r"\b(?:issue|incident|hotfix)\b", 1),
+    ),
+    "builtin/refactor": (
+        (r"\b(?:refactor\w*|remani\w*|restructur\w*|clean\s+up|cleanup|nettoy\w*|rename|renomm\w*|decoupl\w*|simplify|simplif\w*)\b", 3),
+        (r"\b(?:debt|dette|extract)\b", 2),
+    ),
+    "builtin/review": (
+        (r"\b(?:review|revue|audit|code\s+review|mr\s+review|pr\s+review)\b", 3),
+        (r"\b(?:inspect\w*|check\s+diff)\b", 2),
+    ),
+    "builtin/spec": (
+        (r"\b(?:spec|specif\w*|adr|rfc|architecture|conception)\b", 3),
+        (r"\b(?:design\s+doc|design)\b", 2),
+    ),
+    "builtin/research": (
+        (r"\b(?:research|recherch\w*|compar\w*|etude|benchmark|investigat\w*|spike|poc)\b", 3),
+    ),
+    "builtin/explore": (
+        (r"\b(?:explore|explor\w*|comprend\w*|understand|walkthrough|onboard|cartograph\w*)\b", 3),
+    ),
+    "builtin/quick": (
+        (r"\b(?:typo|faute|one[- ]line|petite\s+modif\w*|quick|rapide|minor|mineur|tweak)\b", 3),
+    ),
+    "builtin/feature": (
+        (r"\b(?:feature|fonctionnalit\w*|implement\w*|add|ajouter|ajout|create|creer|build|construire|endpoint|support)\b", 2),
+    ),
+}
+
+
 def suggest_workflow(text: str, git_state: dict | None = None) -> dict:
-    """Deterministic offline FR/EN workflow suggestion based on text and structural Git signals."""
-    t = text.lower()
+    """Deterministic offline FR/EN workflow suggestion using word-boundary weighted scoring."""
+    t = strip_accents(text).lower()
     reasons: list[str] = []
     extensions: list[str] = []
 
-    def has_any(*words: str) -> bool:
-        return any(w in t for w in words)
+    scores: dict[str, int] = {}
+    for dom, patterns in _DOMAIN_SIGNALS.items():
+        sc = 0
+        for pat, weight in patterns:
+            matches_found = re.findall(pat, t)
+            if matches_found:
+                sc += weight * len(matches_found)
+        scores[dom] = sc
 
-    if has_any("bug", "fix", "crash", "error", "erreur", "corrig", "panne", "régression", "regression", "debug", "échec", "fail"):
-        domain = "builtin/debug"
-        reasons.append("failure/debug keywords detected")
-    elif has_any("refactor", "remani", "restructur", "clean up", "nettoy", "rename", "renomm"):
-        domain = "builtin/refactor"
-        reasons.append("refactoring keywords detected")
-    elif has_any("review", "revue", "audit", "inspect"):
-        domain = "builtin/review"
-        reasons.append("review keywords detected")
-    elif has_any("spec", "spécif", "adr", "design", "architecture", "rfc"):
-        domain = "builtin/spec"
-        reasons.append("specification/design keywords detected")
-    elif has_any("research", "recherch", "compar", "étude", "etude", "benchmark", "investigat"):
-        domain = "builtin/research"
-        reasons.append("research keywords detected")
-    elif has_any("explore", "explor", "comprend", "understand", "walkthrough", "map"):
-        domain = "builtin/explore"
-        reasons.append("exploration keywords detected")
-    elif has_any("typo", "faute", "one-line", "petite modif", "quick", "rapide", "minor", "mineur"):
-        domain = "builtin/quick"
-        reasons.append("small targeted change keywords detected")
+    best_score = max(scores.values())
+    if best_score > 0:
+        # Deterministic tie-breaking by domain priority order
+        priority = (
+            "builtin/debug", "builtin/refactor", "builtin/review", "builtin/spec",
+            "builtin/research", "builtin/explore", "builtin/quick", "builtin/feature",
+        )
+        domain = next(d for d in priority if scores[d] == best_score)
+        reasons.append(f"highest weighted signal score ({best_score}) for {domain}")
     else:
         domain = "builtin/feature"
-        reasons.append("defaulting to feature delivery workflow")
+        reasons.append("defaulting to feature delivery workflow (no specialized domain keywords)")
 
     root_modules: set[str] = set()
     dirty_paths = (git_state or {}).get("dirty_paths") or []
@@ -743,19 +770,18 @@ def suggest_workflow(text: str, git_state: dict | None = None) -> dict:
         reasons.append(f"multiple root modules dirty ({len(root_modules)})")
         extensions.append("builtin/checkpointing")
 
-    if has_any("long", "plusieurs sessions", "multi-session", "migration", "overnight", "complexe", "complex", "large"):
+    if re.search(r"\b(?:long|plusieurs\s+sessions|multi[- ]session|migration|overnight|complexe|complex|large)\b", t):
         extensions.extend(["builtin/checkpointing", "builtin/long_running"])
         reasons.append("multi-session/complexity signals detected")
-    if has_any("parallel", "parallèl", "subagent", "sous-agent", "multi-agent", "delegate", "délég"):
+    if re.search(r"\b(?:parallel\w*|subagent\w*|sous[- ]agent\w*|multi[- ]agent|delegate|deleg\w*)\b", t):
         if domain != "builtin/quick":
             extensions.append("builtin/multi_agent")
             reasons.append("parallelization signals detected")
-    if has_any("security", "sécurit", "auth", "crypto", "billing", "payment", "critique", "critical", "high risk"):
+    if re.search(r"\b(?:security|securit\w*|auth\w*|crypto\w*|billing|payment|paiement|critique|critical|high[- ]risk)\b", t):
         if domain != "builtin/review":
             extensions.append("builtin/independent_review")
             reasons.append("high-risk/security signals detected")
 
-    # Deduplicate keeping deterministic order.
     dedup_ext = []
     for e in extensions:
         if e not in dedup_ext:
@@ -764,6 +790,7 @@ def suggest_workflow(text: str, git_state: dict | None = None) -> dict:
     return {
         "domain": domain,
         "extensions": dedup_ext,
+        "scores": {k: v for k, v in scores.items() if v > 0},
         "reasons": reasons,
         "mode": "deterministic_offline_fallback",
         "root_modules_detected": sorted(root_modules),

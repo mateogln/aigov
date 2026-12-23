@@ -126,7 +126,10 @@ class V03Test(unittest.TestCase):
         self.assertIn("discover", t["needs_recheck_nodes"])
         self.assertIn("builtin/checkpointing", t["extensions"])
 
-        # Reopen requires reason
+        # Valid lifecycle pending -> running -> completed, then reopen requires reason
+        with self.assertRaises(Error):
+            tasks.transition_task(self.db, self.ddir, t["id"], "completed", expected_revision=t["revision"])
+        t = tasks.transition_task(self.db, self.ddir, t["id"], "running", expected_revision=t["revision"])
         t = tasks.transition_task(self.db, self.ddir, t["id"], "completed", expected_revision=t["revision"])
         with self.assertRaises(Error):
             tasks.transition_task(self.db, self.ddir, t["id"], "running", expected_revision=t["revision"])

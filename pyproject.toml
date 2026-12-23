@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aigov-cli"
-version = "0.6.0"
+version = "1.0.0b1"
 description = "OpenCode-first repository governance"
 requires-python = ">=3.11"
 dependencies = []

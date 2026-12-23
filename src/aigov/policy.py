@@ -24,6 +24,8 @@ __all__ = [
     "ID",
     "RULE_ID",
     "SURFACE_KINDS",
+    "SKILL_RESOURCE_DIRS",
+    "EXEC_SKILL_EXT",
     "text_clean",
     "matches",
     "validate_policy",
@@ -33,6 +35,7 @@ __all__ = [
     "enforce_previous",
     "violation",
     "call_name",
+    "ast_grep_version_qualified",
     "check_all",
     "counts",
     "validate_baseline",
@@ -42,6 +45,11 @@ __all__ = [
 ID = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
 RULE_ID = re.compile(r"^L[12]-[A-Z0-9][A-Z0-9-]{0,62}$")
 SURFACE_KINDS = frozenset({"instructions", "config", "command", "agent", "skill", "plugin"})
+SKILL_RESOURCE_DIRS = frozenset({"references", "templates", "examples"})
+EXEC_SKILL_EXT = frozenset({
+    ".sh", ".bash", ".zsh", ".py", ".js", ".mjs", ".cjs", ".ts",
+    ".rb", ".pl", ".php", ".ps1", ".bat", ".cmd", ".exe",
+})
 _AST_GREP_EXT = {
     "Python": {".py"},
     "JavaScript": {".js", ".jsx", ".mjs", ".cjs"},
@@ -167,15 +175,42 @@ def validate_policy(data, level: str):
             raise Error("Unsupported ast-grep language")
     skill_ids: set[str] = set()
     for s in list_of(data.get("skills"), "skills", 100):
-        require_dict(s, "skill", ["id", "description", "steps", "references"])
+        require_dict(
+            s,
+            "skill",
+            ["id", "kind", "description", "steps", "references", "resources", "when_to_use", "when_not_to_use"],
+        )
         if not ID.fullmatch(str(s.get("id"))) or s["id"] in skill_ids:
             raise Error("Invalid or duplicate skill ID")
         skill_ids.add(s["id"])
+        skind = s.get("kind", "inline")
+        if skind not in ("inline", "markdown"):
+            raise Error(f"Invalid skill kind for {s['id']}: {skind!r}")
         text_clean(s.get("description"), "description", 500)
-        if not s.get("steps"):
-            raise Error("Missing skill steps")
-        for t in list_of(s["steps"], "steps", 30):
-            text_clean(t, "step", 1000)
+        for opt_k in ("when_to_use", "when_not_to_use"):
+            if opt_k in s and s[opt_k] is not None:
+                text_clean(s[opt_k], f"skill.{opt_k}", 500)
+        if skind == "inline":
+            if not s.get("steps"):
+                raise Error("Missing skill steps")
+            for t in list_of(s["steps"], "steps", 30):
+                text_clean(t, "step", 1000)
+            if s.get("resources"):
+                raise Error(f"Inline skill {s['id']} cannot declare companion resources; use kind='markdown'")
+        else:
+            if s.get("steps"):
+                raise Error(f"Markdown skill {s['id']} should author steps in .agents/skills/{s['id']}/SKILL.md, not inline")
+            seen_res: set[str] = set()
+            for r in list_of(s.get("resources", []), "resources", 30):
+                safe_rel(r)
+                parts = PurePosixPath(r).parts
+                if len(parts) < 2 or parts[0] not in SKILL_RESOURCE_DIRS:
+                    raise Error(
+                        f"Skill resource '{r}' must reside under references/, templates/, or examples/"
+                    )
+                if r in seen_res:
+                    raise Error(f"Duplicate skill resource: {r}")
+                seen_res.add(r)
         for p in list_of(s.get("references", []), "references", 30):
             safe_rel(p)
     facts = data.get("facts", {})
@@ -215,6 +250,13 @@ def merge(team, project):
             raise Error(
                 f"Executable plugin surface refused by default (L1 allow_executable_plugins is not true): {surf['path']}"
             )
+    for s in project.get("skills", []):
+        if s.get("kind") == "markdown" and not allow_plugins:
+            for r in s.get("resources", []):
+                if PurePosixPath(r).suffix.lower() in EXEC_SKILL_EXT:
+                    raise Error(
+                        f"Executable skill resource refused by default (L1 allow_executable_plugins is not true): {s['id']}/{r}"
+                    )
     return {k: team[k] + project[k] for k in ("guides", "checks", "skills")}
 
 
@@ -336,6 +378,21 @@ def _ast_grep_batch(snapshot, rule, files: list[str], ast_grep: str) -> list[dic
     return out
 
 
+def ast_grep_version_qualified(binary: str = "ast-grep") -> bool:
+    """Return True if ast-grep is >= 0.51.4 (qualified in Gate 0 G0-11 for exact batch equivalence)."""
+    try:
+        res = run([binary, "--version"], check=False, timeout=10)
+    except Error:
+        return False
+    if res.returncode != 0:
+        return False
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", res.stdout.decode("utf-8", errors="replace"))
+    if not m:
+        return False
+    ver = tuple(int(g) for g in m.groups())
+    return ver >= (0, 51, 4)
+
+
 def check_all(
     snapshot,
     checks,
@@ -345,9 +402,29 @@ def check_all(
     ast_grep_batch: bool = False,
 ):
     violations = []
+    text_cache: dict[str, str | None] = {}
+    ast_cache: dict[str, ast.AST] = {}
+
+    def _cached_text(p: str, max_bytes: int, strict_large: bool = False) -> str | None:
+        key = f"{p}:{max_bytes}"
+        if key in text_cache:
+            return text_cache[key]
+        e = snapshot.entries[p]
+        try:
+            t = snapshot.text(p, max_bytes)
+        except Error:
+            if strict_large and e.size > max_bytes and PurePosixPath(p).suffix in CODE_EXT | {".json", ".yaml", ".yml", ".md", ".txt"}:
+                raise
+            if not strict_large:
+                raise
+            text_cache[key] = None
+            return None
+        text_cache[key] = t
+        return t
+
     for rule in checks:
         kind = rule["kind"]
-        value = rule["value"]
+        value = rule.get("value")
         if kind == "command":
             if skip_commands:
                 continue
@@ -392,11 +469,8 @@ def check_all(
                 if SENSITIVE.search(p):
                     violations.append(violation(rule, p, 1, "sensitive filename"))
                     continue
-                try:
-                    t = snapshot.text(p, 2_000_000)
-                except Error:
-                    if e.size > 2_000_000 and PurePosixPath(p).suffix in CODE_EXT | {".json", ".yaml", ".yml", ".md", ".txt"}:
-                        raise
+                t = _cached_text(p, 2_000_000, strict_large=True)
+                if t is None:
                     continue
                 for m in SECRET.finditer(t):
                     violations.append(violation(rule, p, t.count("\n", 0, m.start()) + 1, digest(m.group().encode())))
@@ -404,11 +478,14 @@ def check_all(
             if kind.startswith("python-"):
                 if not p.endswith(".py"):
                     continue
-                t = snapshot.text(p)
-                try:
-                    tree = ast.parse(t, filename=p)
-                except SyntaxError as err:
-                    raise Error(f"Cannot parse {p}: {err}") from err
+                tree = ast_cache.get(p)
+                if tree is None:
+                    t = _cached_text(p, 2_000_000, strict_large=False)
+                    try:
+                        tree = ast.parse(t or "", filename=p)
+                    except SyntaxError as err:
+                        raise Error(f"Cannot parse {p}: {err}") from err
+                    ast_cache[p] = tree
                 for node in ast.walk(tree):
                     if kind == "python-no-call" and isinstance(node, ast.Call) and call_name(node.func) == value:
                         violations.append(violation(rule, p, node.lineno, ast.dump(node, include_attributes=False)))
