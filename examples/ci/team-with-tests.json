@@ -1,0 +1,9 @@
+{
+  "schema":1,"version":"1.0.0-example-with-tests",
+  "guides":[{"id":"L1-QUALITY","text":"Keep the code small and validate behavior with tests. Never weaken the test suite."}],
+  "checks":[
+    {"id":"L1-SECRET","kind":"secret-scan","scope":["**"],"value":true,"message":"Possible secret; remove it."},
+    {"id":"L1-TEST","kind":"command","scope":["**"],"value":true,"argv":["python3","-m","unittest","discover","-s","tests"],"cwd":".","timeout":120,"message":"The native test suite must pass."}
+  ],
+  "skills":[]
+}

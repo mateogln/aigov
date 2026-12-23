@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "version": "1",
+  "guides": [
+    {"id":"L2-TEST","text":"Keep domain calculations in src/service.py and test behavior with the standard library unittest.","reason":"Preserve simple project structure.","retire_when":"The service is split into domain modules."}
+  ],
+  "checks": [
+    {"id":"L2-SUBPROCESS","kind":"python-no-import","scope":["src/**/*.py"],"value":"subprocess","message":"Domain code must not launch external processes."}
+  ],
+  "skills": [
+    {"id":"add-calculation","description":"Add or modify a domain calculation and its unit test.","steps":["Read src/service.py and tests/test_service.py.","Implement the smallest change to the domain function.","Add a focused unittest covering expected behavior.","Run python -m unittest discover -s tests."],"references":["src/service.py","tests/test_service.py"]}
+  ]
+}

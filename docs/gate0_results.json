@@ -1,0 +1,129 @@
+{
+  "timestamp_utc": "2026-12-23T09:10:51Z",
+  "environment": {
+    "python": "3.12.3",
+    "sqlite": "3.45.1",
+    "platform": "Linux-6.8.0-51-generic-x86_64-with-glibc2.39",
+    "git": "git version 2.43.0"
+  },
+  "checks": [
+    {
+      "id": "G0-01",
+      "status": "PASS",
+      "summary": "opencode v2.6.7 (variant=v2, --standalone=True, --format json=True)",
+      "details": {
+        "raw_version": "opencode v2.6.7",
+        "version": "2.6.7",
+        "major": 2,
+        "variant": "v2",
+        "has_standalone": true,
+        "has_format_json": true,
+        "service_status_rc": 0,
+        "service_status_output": "stopped"
+      }
+    },
+    {
+      "id": "G0-02",
+      "status": "PARTIAL",
+      "summary": "Offline config resolution verified with --standalone (model_preserved=True, env_instructions_added=True, project_config_disabled=True, global_user_config_still_loaded=True). Shared background service & live LLM prompt loading remain NOT_QUALIFIED.",
+      "details": {
+        "merge_source_count": 5,
+        "model_preserved": true,
+        "env_instructions_added": true,
+        "project_config_disabled_by_env": true,
+        "global_user_config_still_loaded": true,
+        "live_session_verified": false
+      }
+    },
+    {
+      "id": "G0-03",
+      "status": "NOT_QUALIFIED",
+      "summary": "Requires live OpenCode session/LLM provider to verify skill discovery without wrapper.",
+      "details": {}
+    },
+    {
+      "id": "G0-04",
+      "status": "NOT_QUALIFIED",
+      "summary": "Requires live OpenCode session/LLM provider to verify hot-reload and nested AGENTS.md/CLAUDE.md.",
+      "details": {}
+    },
+    {
+      "id": "G0-05",
+      "status": "NOT_QUALIFIED",
+      "summary": "Requires isolated authenticated OpenCode test profile; analyzer remains fail-closed (QUALIFIED_OPENCODE_VERSIONS empty).",
+      "details": {}
+    },
+    {
+      "id": "G0-06",
+      "status": "NOT_QUALIFIED",
+      "summary": "Requires 2 concurrent OpenCode sessions in same worktree; explicit --task remains mandatory for writes.",
+      "details": {}
+    },
+    {
+      "id": "G0-07",
+      "status": "PASS",
+      "summary": "SQLite 3.45.1 on ext4; 4-process concurrent writes: 60/60 persisted (0 loss).",
+      "details": {
+        "sqlite": {
+          "version": "3.45.1",
+          "qualified_min": true,
+          "wal_warning": "SQLite 3.45.1 is affected by a rare inter-process WAL concurrency bug fixed in 3.44.6 / 3.50.7 / 3.51.3. Prefer upgrading SQLite in production."
+        },
+        "filesystem": {
+          "path": "/tmp/aigov-g0-07-wlxsnf5g/state.db",
+          "probe": "/tmp/aigov-g0-07-wlxsnf5g",
+          "fstype": "ext4",
+          "is_network": false,
+          "detection_exhaustive": true
+        },
+        "written": 60,
+        "persisted": 60
+      }
+    },
+    {
+      "id": "G0-08",
+      "status": "NOT_QUALIFIED",
+      "summary": "Requires interactive OpenCode session to test /aigov-* slash commands (opt-in).",
+      "details": {}
+    },
+    {
+      "id": "G0-09",
+      "status": "NOT_QUALIFIED",
+      "summary": "Requires live OpenCode session with subagent tool enabled.",
+      "details": {}
+    },
+    {
+      "id": "G0-10",
+      "status": "NOT_QUALIFIED",
+      "summary": "Requires live OpenCode session with worktree_create/session_move tools.",
+      "details": {}
+    },
+    {
+      "id": "G0-11",
+      "status": "PASS",
+      "summary": "ast-grep 0.51.4: unit vs batch exact match=True (5 vs 5 violations); hidden+ignored tracked paths covered=True; invalid pattern rejected by both=True.",
+      "details": {
+        "version": "ast-grep 0.51.4",
+        "unit_count": 5,
+        "batch_count": 5,
+        "exact_match": true,
+        "paths_found": [
+          ".hidden/h.py",
+          "app.js",
+          "ignored.py",
+          "src/a.py",
+          "types.ts"
+        ],
+        "expected_paths": [
+          ".hidden/h.py",
+          "app.js",
+          "ignored.py",
+          "src/a.py",
+          "types.ts"
+        ],
+        "invalid_unit_error": "ast-grep failed for src/clean.py: Error: Cannot parse rule INLINE_RULES\nHelp: The file is not a valid ast-grep rule. Please refer to doc and fix the error.\nSee also: https://ast-grep.github.io/guide/rule-config.html\n\n✖ Caused by\n╰▻ Rule must specify a set of AST kinds to match. Try adding `kind` rule.\n\n",
+        "invalid_batch_error": "ast-grep batch failed: Error: Cannot parse rule INLINE_RULES\nHelp: The file is not a valid ast-grep rule. Please refer to doc and fix the error.\nSee also: https://ast-grep.github.io/guide/rule-config.html\n\n✖ Caused by\n╰▻ Rule must specify a set of AST kinds to match. Try adding `kind` rule.\n\n"
+      }
+    }
+  ]
+}
