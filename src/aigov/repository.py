@@ -141,7 +141,7 @@ class Snapshot:
         if e.mode not in ("100644", "100755"):
             raise Error(f"Non-regular file refused: {path}")
         if e.size > max_bytes:
-            raise Error(f"File too large: {path}")
+            raise Error(f"File too large ({e.size} > {max_bytes} bytes): {path}")
         with self._lock:
             if self._batch is None:
                 self._batch = subprocess.Popen(
@@ -163,6 +163,51 @@ class Snapshot:
                 return blob
             except (OSError, ValueError) as err:
                 raise Error(f"Git blob read failed: {path}") from err
+
+    def iter_chunks(self, path: str, chunk_size: int = 1_048_576):
+        e = self.entries.get(path)
+        if not e:
+            raise Error(f"Missing tracked file: {path}")
+        if e.mode not in ("100644", "100755"):
+            raise Error(f"Non-regular file refused: {path}")
+        if e.size <= 2_000_000:
+            data = self.read(path, max_bytes=2_000_000)
+            for i in range(0, len(data), chunk_size):
+                yield data[i : i + chunk_size]
+            return
+        proc = subprocess.Popen(
+            ["git", "-C", str(self.root), "cat-file", "blob", e.oid],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        completed = False
+        try:
+            assert proc.stdout is not None
+            while True:
+                chunk = proc.stdout.read(chunk_size)
+                if not chunk:
+                    break
+                yield chunk
+            completed = True
+        finally:
+            if proc.stdout is not None:
+                proc.stdout.close()
+            if not completed:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                if proc.stderr is not None:
+                    proc.stderr.close()
+            else:
+                err_out = proc.stderr.read() if proc.stderr is not None else b""
+                if proc.stderr is not None:
+                    proc.stderr.close()
+                rc = proc.wait()
+                if rc != 0:
+                    raise Error(f"Git blob stream failed for {path}: {err_out.decode(errors='replace')[-500:]}")
 
     def close(self) -> None:
         if self._batch:
@@ -310,7 +355,7 @@ class WorkingTreeSnapshot:
         if e.mode not in ("100644", "100755"):
             raise Error(f"Non-regular file refused: {path}")
         if e.size > max_bytes:
-            raise Error(f"File too large: {path}")
+            raise Error(f"File too large ({e.size} > {max_bytes} bytes): {path}")
         if path in self._disk_paths or self._head_snap is None:
             full = within(self.root, path)
             try:
@@ -318,9 +363,29 @@ class WorkingTreeSnapshot:
             except OSError as err:
                 raise Error(f"Working tree read failed: {path}") from err
             if len(data) > max_bytes:
-                raise Error(f"File too large: {path}")
+                raise Error(f"File too large ({len(data)} > {max_bytes} bytes): {path}")
             return data
         return self._head_snap.read(path, max_bytes=max_bytes)
+
+    def iter_chunks(self, path: str, chunk_size: int = 1_048_576):
+        e = self.entries.get(path)
+        if not e:
+            raise Error(f"Missing file in working tree snapshot: {path}")
+        if e.mode not in ("100644", "100755"):
+            raise Error(f"Non-regular file refused: {path}")
+        if path in self._disk_paths or self._head_snap is None:
+            full = within(self.root, path)
+            try:
+                with full.open("rb") as fh:
+                    while True:
+                        chunk = fh.read(chunk_size)
+                        if not chunk:
+                            break
+                        yield chunk
+            except OSError as err:
+                raise Error(f"Working tree stream read failed: {path}") from err
+            return
+        yield from self._head_snap.iter_chunks(path, chunk_size=chunk_size)
 
     def json(self, path: str):
         return parse(self.read(path), path)

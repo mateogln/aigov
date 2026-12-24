@@ -1,5 +1,5 @@
 from __future__ import annotations
-import ast, json, re, tempfile
+import ast, codecs, contextlib, json, re, tempfile
 from collections import Counter
 from pathlib import Path, PurePosixPath
 from .common import (
@@ -17,7 +17,7 @@ from .common import (
     text_clean,
     within,
 )
-from .repository import CODE_EXT, classify_agent_surface
+from .repository import classify_agent_surface
 
 # Re-exported for backwards compatibility with v0.1.0 imports.
 __all__ = [
@@ -67,6 +67,8 @@ _AST_GREP_EXT = {
     "Swift": {".swift"},
 }
 _GLOB_CHARS = re.compile(r"[*?\[\]{}]")
+_SMALL_FILE_MAX_BYTES = 2_000_000
+_AST_MAX_BYTES = 20_000_000
 
 
 def _validate_approved_surfaces(items, level: str) -> None:
@@ -142,13 +144,16 @@ def validate_policy(data, level: str):
                 if "excerpt" in e:
                     text_clean(e["excerpt"], "excerpt", 400)
     for c in list_of(data.get("checks"), "checks", 200):
-        require_dict(c, "check", ["id", "kind", "scope", "value", "message", "language", "argv", "cwd", "timeout"])
+        require_dict(c, "check", ["id", "kind", "scope", "exclude", "value", "message", "language", "argv", "cwd", "timeout"])
         rule_id(c, level, seen)
         text_clean(c.get("message"), "message", 1000)
         for g in list_of(c.get("scope"), "scope", 30):
             string(g, "glob", 200)
         if not c["scope"]:
             raise Error("Empty scope")
+        if "exclude" in c:
+            for g in list_of(c.get("exclude"), "exclude", 30):
+                string(g, "glob", 200)
         kind = c.get("kind")
         if kind not in ("forbidden-path", "python-no-call", "python-no-import", "ast-grep", "secret-scan", "command"):
             raise Error(f"Unsupported check type: {kind}")
@@ -301,7 +306,7 @@ def _ast_grep_unit(snapshot, rule, files: list[str], ast_grep: str) -> list[dict
             continue
         with tempfile.TemporaryDirectory() as td:
             q = Path(td) / ("source" + PurePosixPath(p).suffix)
-            q.write_bytes(snapshot.read(p))
+            q.write_bytes(snapshot.read(p, _AST_MAX_BYTES))
             spec = {
                 "id": rule["id"],
                 "language": rule["language"],
@@ -338,7 +343,7 @@ def _ast_grep_batch(snapshot, rule, files: list[str], ast_grep: str) -> list[dic
         for idx, p in enumerate(targets):
             name = f"f{idx:06d}{PurePosixPath(p).suffix}"
             mapping[name] = p
-            (root / name).write_bytes(snapshot.read(p))
+            (root / name).write_bytes(snapshot.read(p, _AST_MAX_BYTES))
         spec = {
             "id": rule["id"],
             "language": rule["language"],
@@ -393,6 +398,84 @@ def ast_grep_version_qualified(binary: str = "ast-grep") -> bool:
     return ver >= (0, 51, 4)
 
 
+def _scan_secrets_stream(
+    snapshot,
+    rule,
+    path: str,
+    chunk_size: int = 1_048_576,
+    overlap: int = 4096,
+) -> list[dict]:
+    """Stream-scan a large file for secrets in bounded O(chunk_size) memory.
+
+    Preserves exact line numbers and match digests across chunk boundaries,
+    and aborts immediately on NUL bytes or non-UTF-8 binary content.
+    """
+    decoder = codecs.getincrementaldecoder("utf-8")("strict")
+    violations: list[dict] = []
+    tail = ""
+    base_line = 1
+    min_start = 0
+
+    def _scan_window(window: str, final: bool) -> str:
+        nonlocal base_line, min_start
+        if not window:
+            return ""
+        if final:
+            for m in SECRET.finditer(window):
+                if m.start() < min_start:
+                    continue
+                line = base_line + window.count("\n", 0, m.start())
+                violations.append(violation(rule, path, line, digest(m.group().encode())))
+            base_line += window.count("\n")
+            min_start = 0
+            return ""
+
+        cut = max(min_start, len(window) - overlap)
+        if cut <= min_start:
+            return window
+        next_start = cut
+        for m in SECRET.finditer(window):
+            if m.start() < min_start:
+                continue
+            if m.end() <= cut:
+                line = base_line + window.count("\n", 0, m.start())
+                violations.append(violation(rule, path, line, digest(m.group().encode())))
+            else:
+                if m.start() < next_start:
+                    next_start = m.start()
+                break
+        max_tail = max(overlap * 4, 65536)
+        if len(window) - next_start > max_tail:
+            forced_cut = len(window) - overlap
+            for m in SECRET.finditer(window, next_start):
+                if m.start() < forced_cut:
+                    line = base_line + window.count("\n", 0, m.start())
+                    violations.append(violation(rule, path, line, digest(m.group().encode())))
+            next_start = forced_cut
+        # Keep 1 preceding char as word-boundary context for regex \b in the next window.
+        keep_from = next_start - 1 if next_start > 0 else 0
+        min_start = next_start - keep_from
+        base_line += window.count("\n", 0, keep_from)
+        return window[keep_from:]
+
+    with contextlib.closing(snapshot.iter_chunks(path, chunk_size=chunk_size)) as chunks:
+        for raw in chunks:
+            if b"\0" in raw:
+                return []
+            try:
+                text = decoder.decode(raw, final=False)
+            except UnicodeDecodeError:
+                return []
+            if text:
+                tail = _scan_window(tail + text, final=False)
+        try:
+            end_text = decoder.decode(b"", final=True)
+        except UnicodeDecodeError:
+            return []
+        _scan_window(tail + end_text, final=True)
+    return violations
+
+
 def check_all(
     snapshot,
     checks,
@@ -405,21 +488,20 @@ def check_all(
     text_cache: dict[str, str | None] = {}
     ast_cache: dict[str, ast.AST] = {}
 
-    def _cached_text(p: str, max_bytes: int, strict_large: bool = False) -> str | None:
-        key = f"{p}:{max_bytes}"
-        if key in text_cache:
-            return text_cache[key]
-        e = snapshot.entries[p]
+    def _cached_text(p: str, max_bytes: int, ignore_binary: bool = False) -> str | None:
+        if p in text_cache:
+            cached = text_cache[p]
+            if cached is None and not ignore_binary:
+                raise Error(f"Non UTF-8/binary: {p}")
+            return cached
         try:
             t = snapshot.text(p, max_bytes)
-        except Error:
-            if strict_large and e.size > max_bytes and PurePosixPath(p).suffix in CODE_EXT | {".json", ".yaml", ".yml", ".md", ".txt"}:
-                raise
-            if not strict_large:
-                raise
-            text_cache[key] = None
-            return None
-        text_cache[key] = t
+        except Error as err:
+            if ignore_binary and str(err).startswith("Non UTF-8/binary:"):
+                text_cache[p] = None
+                return None
+            raise
+        text_cache[p] = t
         return t
 
     for rule in checks:
@@ -437,7 +519,7 @@ def check_all(
                         raise Error(f"Command check refuses nonregular tracked file: {p}")
                     q = within(dest, p)
                     q.parent.mkdir(parents=True, exist_ok=True)
-                    q.write_bytes(snapshot.read(p, 20_000_000))
+                    q.write_bytes(snapshot.read(p, _AST_MAX_BYTES))
                     if e.mode == "100755":
                         q.chmod(0o755)
                 cwd = dest if rule.get("cwd", ".") == "." else within(dest, rule["cwd"])
@@ -445,7 +527,11 @@ def check_all(
                 if result.returncode:
                     violations.append(violation(rule, "<command>", 1, "exit:" + str(result.returncode)))
             continue
-        files = sorted(p for p in snapshot.entries if matches(p, rule["scope"]))
+        excludes = rule.get("exclude") or ()
+        files = sorted(
+            p for p in snapshot.entries
+            if matches(p, rule["scope"]) and not (excludes and matches(p, excludes))
+        )
         if kind == "ast-grep":
             for p in files:
                 if snapshot.entries[p].mode not in ("100644", "100755"):
@@ -469,7 +555,16 @@ def check_all(
                 if SENSITIVE.search(p):
                     violations.append(violation(rule, p, 1, "sensitive filename"))
                     continue
-                t = _cached_text(p, 2_000_000, strict_large=True)
+                if e.size > _SMALL_FILE_MAX_BYTES:
+                    violations.extend(_scan_secrets_stream(snapshot, rule, p))
+                    continue
+                try:
+                    t = _cached_text(p, _SMALL_FILE_MAX_BYTES, ignore_binary=True)
+                except Error as err:
+                    if str(err).startswith("File too large"):
+                        violations.extend(_scan_secrets_stream(snapshot, rule, p))
+                        continue
+                    raise
                 if t is None:
                     continue
                 for m in SECRET.finditer(t):
@@ -480,7 +575,7 @@ def check_all(
                     continue
                 tree = ast_cache.get(p)
                 if tree is None:
-                    t = _cached_text(p, 2_000_000, strict_large=False)
+                    t = _cached_text(p, _AST_MAX_BYTES, ignore_binary=False)
                     try:
                         tree = ast.parse(t or "", filename=p)
                     except SyntaxError as err:

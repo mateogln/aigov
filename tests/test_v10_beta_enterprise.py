@@ -7,7 +7,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from aigov import __version__, cli, compiler, context, knowledge, local, memory, policy, repository, storage, tasks, workflows, workspace
-from aigov.common import ConflictError, Error, git
+from aigov.common import ConflictError, Error, digest, git
 
 
 def run_cli(argv: list[str], env: dict | None = None) -> tuple[int, str, str]:
@@ -693,6 +693,117 @@ class V10BetaEnterpriseTest(unittest.TestCase):
         self.assertIn("--approve-governance", gl)
         self.assertIn("GIT_DEPTH: \"0\"", gl)
         self.assertIn("aigov verify --ref INDEX --partial-local", pc)
+
+    def test_large_files_stream_secret_scan_and_ast_no_crash(self):
+        # 1. Clean large JSON (> 2.5 MB), large Python (> 2.5 MB), and large binary (> 2.5 MB)
+        big_json = self.repo / "package-lock.json"
+        big_json.write_text('{"entries":[\n' + ('  "item-padding-value",\n' * 120_000) + '  "end"\n]}\n', encoding="utf-8")
+        self.assertGreater(big_json.stat().st_size, 2_500_000)
+
+        big_py = self.repo / "src" / "generated_table.py"
+        big_py.parent.mkdir(parents=True, exist_ok=True)
+        big_py.write_text("DATA = [\n" + ("    1234567890,\n" * 160_000) + "]\n", encoding="utf-8")
+        self.assertGreater(big_py.stat().st_size, 2_500_000)
+
+        big_bin = self.repo / "assets" / "blob.bin"
+        big_bin.parent.mkdir(parents=True, exist_ok=True)
+        big_bin.write_bytes(b"\x89PNG\r\n\x1a\n\x00" + (b"\xff\x00\xab\xcd" * 700_000))
+        self.assertGreater(big_bin.stat().st_size, 2_500_000)
+
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "add large files")
+
+        # aigov init --apply and verify --ci and verify --working-tree must succeed (no File too large crash)
+        rc, out, err = run_cli(["init", "--repo", str(self.repo), "--team", str(self.team), "--apply"], self.env)
+        self.assertEqual(rc, 0, err)
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "init with large files")
+        base_sha = git(self.repo, "rev-parse", "HEAD").decode().strip()
+
+        rc, out, err = run_cli(["verify", "--ci", "--repo", str(self.repo), "--team", str(self.team), "--base", base_sha], self.env)
+        self.assertEqual(rc, 0, err)
+        rc, out, err = run_cli(["verify", "--working-tree", "--repo", str(self.repo), "--team", str(self.team)], self.env)
+        self.assertEqual(rc, 0, err)
+
+        # 2. Unstaged secret appended to > 2.5 MB JSON is still detected with exact line number
+        secret_tok = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2"
+        with big_json.open("a", encoding="utf-8") as fh:
+            fh.write(f"// leaked {secret_tok}\n")
+        expected_line = big_json.read_text(encoding="utf-8").count("\n")
+
+        rc, out, err = run_cli(["verify", "--working-tree", "--repo", str(self.repo), "--team", str(self.team)], self.env)
+        self.assertEqual(rc, 1, f"Expected working-tree secret violation, got {rc}: {out} {err}")
+        payload = json.loads(out)
+        sec_hits = [v for v in payload["violations"] if v["path"] == "package-lock.json"]
+        self.assertEqual(len(sec_hits), 1)
+        self.assertEqual(sec_hits[0]["line"], expected_line)
+
+        # Committed secret in > 2.5 MB JSON is also caught in CI via Snapshot streaming
+        git(self.repo, "add", "package-lock.json")
+        git(self.repo, "commit", "-q", "-m", "leak secret in large json")
+        rc, out, err = run_cli(["verify", "--ci", "--repo", str(self.repo), "--team", str(self.team), "--base", base_sha], self.env)
+        self.assertEqual(rc, 1, f"Expected CI secret violation, got {rc}: {out} {err}")
+        ci_payload = json.loads(out)
+        ci_hits = [v for v in ci_payload["violations"] if v["path"] == "package-lock.json"]
+        self.assertEqual(len(ci_hits), 1)
+        self.assertEqual(ci_hits[0]["line"], expected_line)
+        self.assertEqual(ci_hits[0]["fingerprint"], sec_hits[0]["fingerprint"])
+
+        # 3. Chunk-boundary equivalence: secret straddling chunk boundary matches in-memory scan identically
+        boundary_file = self.repo / "boundary.txt"
+        boundary_text = ("x" * 115) + "\n" + ("y" * 5) + " " + secret_tok + "\n" + ("z" * 100) + "\n"
+        boundary_file.write_text(boundary_text, encoding="utf-8")
+        git(self.repo, "add", "boundary.txt")
+        git(self.repo, "commit", "-q", "-m", "boundary test")
+        rule = {"id": "L1-SEC-TEST", "kind": "secret-scan", "scope": ["**"], "value": True, "message": "No secrets"}
+        with repository.Snapshot(self.repo, "HEAD") as snap:
+            stream_hits = policy._scan_secrets_stream(snap, rule, "boundary.txt", chunk_size=128, overlap=48)
+        self.assertEqual(len(stream_hits), 1)
+        self.assertEqual(stream_hits[0]["line"], 2)
+        expected_fp = policy.violation(rule, "boundary.txt", 2, digest(secret_tok.encode()))["fingerprint"]
+        self.assertEqual(stream_hits[0]["fingerprint"], expected_fp)
+
+        # 4. AST check still catches violations inside a > 2.5 MB Python file
+        with big_py.open("a", encoding="utf-8") as fh:
+            fh.write("x = eval('1')\n")
+        with repository.WorkingTreeSnapshot(self.repo) as wt:
+            ast_rule = {"id": "L1-PY-EVAL", "kind": "python-no-call", "scope": ["**/*.py"], "value": "eval", "message": "no eval"}
+            ast_hits = policy.check_all(wt, [ast_rule])
+        self.assertEqual(len(ast_hits), 1)
+        self.assertEqual(ast_hits[0]["path"], "src/generated_table.py")
+
+    def test_check_exclude_globs_and_governance_protection(self):
+        gen_py = self.repo / "generated" / "auto.py"
+        gen_py.parent.mkdir(parents=True, exist_ok=True)
+        gen_py.write_text("x = eval('1')\n", encoding="utf-8")
+        bad_py = self.repo / "src" / "bad.py"
+        bad_py.parent.mkdir(parents=True, exist_ok=True)
+        bad_py.write_text("y = eval('2')\n", encoding="utf-8")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "add generated and src eval")
+
+        rule = {
+            "id": "L2-NO-EVAL",
+            "kind": "python-no-call",
+            "scope": ["**/*.py"],
+            "exclude": ["generated/**"],
+            "value": "eval",
+            "message": "no eval",
+        }
+        pol = {"schema": 1, "version": "1", "guides": [], "checks": [rule], "skills": []}
+        policy.validate_policy(pol, "L2")
+        with repository.Snapshot(self.repo, "HEAD") as snap:
+            hits = policy.check_all(snap, [rule])
+        self.assertEqual([h["path"] for h in hits], ["src/bad.py"])
+
+        # Adding an exclude glob to an existing L2 check is rejected by enforce_previous without governance approval
+        old_pol = {
+            "schema": 1, "version": "1", "guides": [],
+            "checks": [{"id": "L2-NO-EVAL", "kind": "python-no-call", "scope": ["**/*.py"], "value": "eval", "message": "no eval"}],
+            "skills": [],
+        }
+        with self.assertRaises(Error):
+            policy.enforce_previous(old_pol, pol)
 
 
 if __name__ == "__main__":
