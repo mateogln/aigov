@@ -194,17 +194,40 @@ def cmd_init_refresh(args, snap, team) -> None:
     use_batch = _resolve_ast_grep_batch(args)
     violations = check_all(snap, merged["checks"], args.ast_grep, skip_commands=True, ast_grep_batch=use_batch)
     secret_ids = {r["id"] for r in merged["checks"] if r["kind"] == "secret-scan"}
-    if any(v["rule"] in secret_ids for v in violations):
-        raise Error("Possible secrets detected; resolve before initialization (never baselined).")
-    actual = counts(violations)
+    secret_violations = [v for v in violations if v["rule"] in secret_ids]
+    non_secret_violations = [v for v in violations if v["rule"] not in secret_ids]
+    if secret_violations:
+        print(f"Possible secrets detected ({len(secret_violations)}, never baselined):", file=sys.stderr)
+        for v in secret_violations:
+            print(f"  - {v['path']}:{v['line']}  [{v['rule']}] {v['message']}", file=sys.stderr)
+        if not (sys.stdin.isatty() and sys.stderr.isatty()):
+            raise Error("Possible secrets detected; resolve before initialization (never baselined).")
+        try:
+            print(
+                f"Continue {args.command} anyway? (secrets will NOT be baselined) [y/N]: ",
+                end="",
+                flush=True,
+                file=sys.stderr,
+            )
+            answer = input()
+        except (EOFError, KeyboardInterrupt):
+            answer = ""
+            print(file=sys.stderr)
+        if answer.strip().lower() not in ("y", "yes", "o", "oui"):
+            raise Error("Initialization aborted due to possible secrets (never baselined).")
+        print(
+            "Continuing without baselining secrets; resolve or exclude them before running 'aigov verify'.",
+            file=sys.stderr,
+        )
+    actual = counts(non_secret_violations)
     if old is None:
         if actual and not args.allow_baseline:
-            out({"violations": violations})
+            out({"violations": non_secret_violations})
             raise Error("Existing violations; resolve or explicitly approve a legacy baseline with --allow-baseline")
         baseline = {"schema": 1, "counts": actual}
     else:
         previous = validate_baseline(snap.json(BASELINE))["counts"]
-        additions = new_violations(violations, previous)
+        additions = new_violations(non_secret_violations, previous)
         if additions and not args.allow_baseline:
             out({"violations": additions})
             raise Error("New violations; resolve before refresh")

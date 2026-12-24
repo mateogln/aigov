@@ -1,5 +1,5 @@
 from __future__ import annotations
-import json, os, sqlite3, subprocess, sys, tempfile, time, unittest
+import contextlib, io, json, os, sqlite3, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -804,6 +804,53 @@ class V10BetaEnterpriseTest(unittest.TestCase):
         }
         with self.assertRaises(Error):
             policy.enforce_previous(old_pol, pol)
+
+    def test_init_secret_reports_locations_and_prompts_interactively(self):
+        fake_secret = "ghp_" + "Z9y8X7w6V5u4T3s2R1q0P9o8"
+        cfg = self.repo / "demo_config.py"
+        cfg.write_text(f"# example\nTOKEN = '{fake_secret}'\n", encoding="utf-8")
+        git(self.repo, "add", "demo_config.py")
+        git(self.repo, "commit", "-q", "-m", "add fake secret")
+
+        # 1. Non-interactive: fails closed (exit 2), prints path:line without leaking secret value
+        err_buf = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_buf):
+            rc = cli.main(["init", "--repo", str(self.repo), "--team", str(self.team), "--apply"])
+        self.assertEqual(rc, 2)
+        self.assertIn("demo_config.py:2", err_buf.getvalue())
+        self.assertNotIn(fake_secret, err_buf.getvalue())
+        self.assertFalse((self.repo / "AGENTS.md").exists())
+
+        # 2. Interactive decline ('n'): aborts cleanly without writing AGENTS.md
+        err_buf = io.StringIO()
+        with (
+            mock.patch.object(sys.stdin, "isatty", return_value=True),
+            mock.patch.object(err_buf, "isatty", return_value=True),
+            mock.patch("builtins.input", return_value="n"),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(err_buf),
+        ):
+            rc = cli.main(["init", "--repo", str(self.repo), "--team", str(self.team), "--apply"])
+        self.assertEqual(rc, 2)
+        self.assertIn("demo_config.py:2", err_buf.getvalue())
+        self.assertFalse((self.repo / "AGENTS.md").exists())
+
+        # 3. Interactive confirm ('y'): proceeds, writes AGENTS.md, never baselines the secret
+        err_buf = io.StringIO()
+        with (
+            mock.patch.object(sys.stdin, "isatty", return_value=True),
+            mock.patch.object(err_buf, "isatty", return_value=True),
+            mock.patch("builtins.input", return_value="y"),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(err_buf),
+        ):
+            rc = cli.main(["init", "--repo", str(self.repo), "--team", str(self.team), "--apply"])
+        self.assertEqual(rc, 0, err_buf.getvalue())
+        self.assertTrue((self.repo / "AGENTS.md").is_file())
+        self.assertIn("demo_config.py:2", err_buf.getvalue())
+        self.assertNotIn(fake_secret, err_buf.getvalue())
+        baseline = json.loads((self.repo / compiler.BASELINE).read_text(encoding="utf-8"))
+        self.assertEqual(baseline["counts"], {})
 
 
 if __name__ == "__main__":
